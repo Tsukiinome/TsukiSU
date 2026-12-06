@@ -16,6 +16,7 @@
 
 #include <linux/kallsyms.h>
 #include "avc.h"
+#include "selinux/selinux.h"
 
 static bool ksu_avc_spoof_enabled;
 static u32 ksu_sid __read_mostly = 0;
@@ -27,7 +28,7 @@ static inline int ksu_selinux_get_sids()
 	if (!err)
 		pr_info("selinux_hide: priv_app_sid: %u\n", priv_app_sid);
 
-	err = security_secctx_to_secid("u:r:ksu:s0", strlen("u:r:ksu:s0"), &ksu_sid);
+	err = security_secctx_to_secid(KERNEL_SU_CONTEXT, strlen(KERNEL_SU_CONTEXT), &ksu_sid);
 	if (err)
 		pr_info("selinux_hide: ksu_sid: %u\n", ksu_sid);
 
