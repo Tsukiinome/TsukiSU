@@ -96,7 +96,7 @@ import me.weishu.kernelsu.R
 import me.weishu.kernelsu.ui.component.bottombar.useNavigationRail
 import me.weishu.kernelsu.ui.component.material.ExpressiveScaffold
 import me.weishu.kernelsu.ui.component.material.ExpressiveToggleButton
-import me.weishu.kernelsu.MainActivityKowsu
+import me.weishu.kernelsu.MainActivityTsukisu
 import me.weishu.kernelsu.MainActivityOfficial
 import me.weishu.kernelsu.ui.component.material.SegmentedColumn
 import me.weishu.kernelsu.ui.component.material.SegmentedDropdownItem
@@ -266,9 +266,9 @@ fun ColorPaletteScreenMaterial(
                                 if (enabled) {
                                     actions.onSetEnableOfficialLauncher(isOfficial)
                                     val pm = context.packageManager
-                                    val kowsuComponent = ComponentName(context, MainActivityKowsu::class.java)
+                                    val tsukisuComponent = ComponentName(context, MainActivityTsukisu::class.java)
                                     val officialComponent = ComponentName(context, MainActivityOfficial::class.java)
-                                    val (enableComp, disableComp) = if (isOfficial) officialComponent to kowsuComponent else kowsuComponent to officialComponent
+                                    val (enableComp, disableComp) = if (isOfficial) officialComponent to tsukisuComponent else tsukisuComponent to officialComponent
 
                                     haptic.performHapticFeedback(HapticFeedbackType.VirtualKey)
                                     pm.setComponentEnabledSetting(enableComp, PackageManager.COMPONENT_ENABLED_STATE_ENABLED, PackageManager.DONT_KILL_APP)
@@ -289,7 +289,7 @@ fun ColorPaletteScreenMaterial(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
-                                    painter = painterResource(id = if (isOfficial) R.drawable.ic_launcher_monochrome else R.drawable.ic_launcher_kowsu),
+                                    painter = painterResource(id = if (isOfficial) R.drawable.ic_launcher_monochrome else R.drawable.ic_launcher_tsukisu),
                                     contentDescription = null,
                                     modifier = Modifier
                                         .size(24.dp)

@@ -20,7 +20,7 @@ import androidx.core.graphics.scale
 import androidx.core.net.toUri
 import com.topjohnwu.superuser.io.SuFile
 import com.topjohnwu.superuser.io.SuFileInputStream
-import me.weishu.kernelsu.MainActivityKowsu
+import me.weishu.kernelsu.MainActivityTsukisu
 import me.weishu.kernelsu.MainActivityOfficial
 import me.weishu.kernelsu.R
 import me.weishu.kernelsu.data.repository.SettingsRepositoryImpl
@@ -299,7 +299,7 @@ object Shortcut {
     fun getDefaultIconBitmap(context: Context): Bitmap? {
         val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
         val isOfficial = prefs.getBoolean("enable_official_launcher", false)
-        val resId = if (isOfficial) R.mipmap.ic_launcher_official else R.mipmap.ic_launcher_kowsu
+        val resId = if (isOfficial) R.mipmap.ic_launcher_official else R.mipmap.ic_launcher_tsukisu
         return getBitmapFromVectorDrawable(context, resId)
     }
 
@@ -309,7 +309,7 @@ object Shortcut {
         return if (isOfficial) {
             ComponentName(context, MainActivityOfficial::class.java)
         } else {
-            ComponentName(context, MainActivityKowsu::class.java)
+            ComponentName(context, MainActivityTsukisu::class.java)
         }
     }
 

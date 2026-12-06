@@ -21,7 +21,7 @@ object AppInfo {
         return if (LocalEnableOfficialLauncher.current) {
             R.drawable.ic_launcher_foreground
         } else {
-            R.drawable.ic_launcher_kowsu
+            R.drawable.ic_launcher_tsukisu
         }
     }
 
@@ -33,7 +33,7 @@ object AppInfo {
         id = if (LocalEnableOfficialLauncher.current) {
             R.drawable.ic_launcher_monochrome
         } else {
-            R.drawable.ic_launcher_kowsu
+            R.drawable.ic_launcher_tsukisu
         }
     )
 }
