@@ -181,9 +181,9 @@ $(info -- KSU_NEW_DCACHE_FLUSH: $(KSU_NEW_DCACHE_FLUSH))
 
 KSU_IS_PR_BUILD ?= 0
 ifeq ($(KSU_IS_PR_BUILD),0)
-KSU_PACKAGE_NAME ?= com.kowx712.supermanager
+KSU_PACKAGE_NAME ?= com.tsukiinome.tsukisu
 else
-KSU_PACKAGE_NAME ?= com.kowx712.supermanager
+KSU_PACKAGE_NAME ?= com.tsukiinome.tsukisu
 endif
 KSU_EXPECTED_SIZE ?= 0x391
 KSU_EXPECTED_HASH ?= b79376dd8e444fe8767daf62e0733b9ce1963c3864b7e0518f69cf07b41cfbac
