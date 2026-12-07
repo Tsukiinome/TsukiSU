@@ -1,0 +1,141 @@
+name: Upstream sync check
+
+# Checks KOWX712/KernelSU (the project this fork started from) for new commits
+# roughly every 10 days. If there's an update:
+#   - tries a clean merge into a new branch and opens a PR for review (never
+#     pushes straight to master — our SELinux rename, signature-cert fix and
+#     rebrand patches could silently get clobbered by an upstream change to
+#     the same files, so a human should look at the diff before it ships)
+#   - if the merge conflicts, no branch/PR is created; you merge by hand
+#   - either way, posts a heads-up to Telegram if BOT_TOKEN/CHAT_ID are set
+#
+# This does NOT build or publish anything by itself. Merging the PR into
+# master is what triggers the normal Build Manager workflow (and, from
+# there, the existing Telegram upload step) to build and ship it.
+
+on:
+  schedule:
+    # Approximately every 10 days (day-of-month wraps, so months <31 days
+    # skip the last slot some months - that's fine for this purpose).
+    - cron: "0 9 */10 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: master
+
+      - name: Fetch upstream KowSU
+        id: upstream
+        run: |
+          git remote add upstream https://github.com/KOWX712/KernelSU.git
+          git fetch upstream master
+          echo "sha=$(git rev-parse upstream/master)" >> "$GITHUB_OUTPUT"
+
+      - name: Compare with last synced commit
+        id: compare
+        run: |
+          LAST_FILE=".github/upstream-sync/last-synced-sha.txt"
+          LAST_SHA=$(cat "$LAST_FILE" 2>/dev/null || echo "")
+          echo "last=$LAST_SHA" >> "$GITHUB_OUTPUT"
+          if [ "$LAST_SHA" = "${{ steps.upstream.outputs.sha }}" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Try merging upstream into a sync branch
+        id: merge
+        if: steps.compare.outputs.changed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          BRANCH="upstream-sync/$(date +%Y-%m-%d)"
+          git checkout -b "$BRANCH"
+          if git merge --no-edit upstream/master; then
+            echo "conflict=false" >> "$GITHUB_OUTPUT"
+            git push origin "$BRANCH"
+          else
+            git merge --abort || true
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+          git checkout master
+
+      - name: Open PR for clean merge
+        if: steps.compare.outputs.changed == 'true' && steps.merge.outputs.conflict == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        env:
+          LAST_SHA: ${{ steps.compare.outputs.last }}
+          NEW_SHA: ${{ steps.upstream.outputs.sha }}
+        run: |
+          {
+            echo "Upstream [KOWX712/KernelSU](https://github.com/KOWX712/KernelSU) moved from \`$LAST_SHA\` to \`$NEW_SHA\`."
+            echo ""
+            echo "Merged cleanly into this branch, no conflicts. **Please review before merging** - this pulls in upstream kernel/manager changes on top of our SELinux rename, signing-cert fix and TsukiSU rebrand, so check that none of those got touched/reverted."
+            echo ""
+            echo "Compare: https://github.com/KOWX712/KernelSU/compare/$LAST_SHA...$NEW_SHA"
+          } > /tmp/pr-body.md
+          gh pr create \
+            --title "Sync upstream KowSU ($(date +%Y-%m-%d))" \
+            --body-file /tmp/pr-body.md \
+            --base master \
+            --head "${{ steps.merge.outputs.branch }}"
+
+      - name: Record checked sha (clean merge only)
+        if: steps.compare.outputs.changed == 'true' && steps.merge.outputs.conflict == 'false'
+        run: |
+          mkdir -p .github/upstream-sync
+          echo "${{ steps.upstream.outputs.sha }}" > .github/upstream-sync/last-synced-sha.txt
+          git add .github/upstream-sync/last-synced-sha.txt
+          git commit -m "ci: record upstream sha synced in PR"
+          git push origin master
+
+      - name: Notify Telegram - PR ready
+        if: steps.compare.outputs.changed == 'true' && steps.merge.outputs.conflict == 'false' && vars.CHAT_ID != '' && secrets.BOT_TOKEN != ''
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ vars.CHAT_ID }}
+          MESSAGE_THREAD_ID: ${{ vars.MESSAGE_THREAD_ID }}
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          TEXT=$(printf '%s\n%s\n%s' \
+            '🔄 *Actualización de KowSU detectada*' \
+            'Se preparó un PR con el merge limpio de upstream. Revisalo antes de mergear:' \
+            "https://github.com/$REPO/pulls")
+          curl -s -X POST "https://api.telegram.org/bot$BOT_TOKEN/sendMessage" \
+            -d chat_id="$CHAT_ID" \
+            ${MESSAGE_THREAD_ID:+-d message_thread_id="$MESSAGE_THREAD_ID"} \
+            -d parse_mode="Markdown" \
+            -d text="$TEXT"
+
+      - name: Notify Telegram - merge conflict
+        if: steps.compare.outputs.changed == 'true' && steps.merge.outputs.conflict == 'true' && vars.CHAT_ID != '' && secrets.BOT_TOKEN != ''
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ vars.CHAT_ID }}
+          MESSAGE_THREAD_ID: ${{ vars.MESSAGE_THREAD_ID }}
+        env:
+          LAST_SHA: ${{ steps.compare.outputs.last }}
+          NEW_SHA: ${{ steps.upstream.outputs.sha }}
+        run: |
+          TEXT=$(printf '%s\n%s\n%s' \
+            '⚠️ *Actualización de KowSU detectada, con conflictos*' \
+            'No se pudo mergear automáticamente, hace falta hacerlo a mano:' \
+            "https://github.com/KOWX712/KernelSU/compare/$LAST_SHA...$NEW_SHA")
+          curl -s -X POST "https://api.telegram.org/bot$BOT_TOKEN/sendMessage" \
+            -d chat_id="$CHAT_ID" \
+            ${MESSAGE_THREAD_ID:+-d message_thread_id="$MESSAGE_THREAD_ID"} \
+            -d parse_mode="Markdown" \
+            -d text="$TEXT"
