@@ -101,13 +101,17 @@ jobs:
           git push origin master
 
       - name: Notify Telegram - PR ready
-        if: steps.compare.outputs.changed == 'true' && steps.merge.outputs.conflict == 'false' && vars.CHAT_ID != '' && secrets.BOT_TOKEN != ''
+        if: steps.compare.outputs.changed == 'true' && steps.merge.outputs.conflict == 'false'
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ vars.CHAT_ID }}
           MESSAGE_THREAD_ID: ${{ vars.MESSAGE_THREAD_ID }}
           REPO: ${{ github.repository }}
         run: |
+          if [ -z "$BOT_TOKEN" ] || [ -z "$CHAT_ID" ]; then
+            echo "BOT_TOKEN/CHAT_ID not set, skipping Telegram notification"
+            exit 0
+          fi
           TEXT=$(printf '%s\n%s\n%s' \
             '🔄 *Actualización de KowSU detectada*' \
             'Se preparó un PR con el merge limpio de upstream. Revisalo antes de mergear:' \
@@ -119,7 +123,7 @@ jobs:
             -d text="$TEXT"
 
       - name: Notify Telegram - merge conflict
-        if: steps.compare.outputs.changed == 'true' && steps.merge.outputs.conflict == 'true' && vars.CHAT_ID != '' && secrets.BOT_TOKEN != ''
+        if: steps.compare.outputs.changed == 'true' && steps.merge.outputs.conflict == 'true'
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ vars.CHAT_ID }}
@@ -127,6 +131,10 @@ jobs:
           LAST_SHA: ${{ steps.compare.outputs.last }}
           NEW_SHA: ${{ steps.upstream.outputs.sha }}
         run: |
+          if [ -z "$BOT_TOKEN" ] || [ -z "$CHAT_ID" ]; then
+            echo "BOT_TOKEN/CHAT_ID not set, skipping Telegram notification"
+            exit 0
+          fi
           TEXT=$(printf '%s\n%s\n%s' \
             '⚠️ *Actualización de KowSU detectada, con conflictos*' \
             'No se pudo mergear automáticamente, hace falta hacerlo a mano:' \
