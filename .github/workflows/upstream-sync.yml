@@ -75,7 +75,6 @@ jobs:
         if: steps.compare.outputs.changed == 'true' && steps.merge.outputs.conflict == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
-        env:
           LAST_SHA: ${{ steps.compare.outputs.last }}
           NEW_SHA: ${{ steps.upstream.outputs.sha }}
         run: |
@@ -107,7 +106,6 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ vars.CHAT_ID }}
           MESSAGE_THREAD_ID: ${{ vars.MESSAGE_THREAD_ID }}
-        env:
           REPO: ${{ github.repository }}
         run: |
           TEXT=$(printf '%s\n%s\n%s' \
@@ -126,7 +124,6 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ vars.CHAT_ID }}
           MESSAGE_THREAD_ID: ${{ vars.MESSAGE_THREAD_ID }}
-        env:
           LAST_SHA: ${{ steps.compare.outputs.last }}
           NEW_SHA: ${{ steps.upstream.outputs.sha }}
         run: |
