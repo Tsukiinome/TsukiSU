@@ -20,6 +20,11 @@ on:
 jobs:
   build:
     runs-on: ${{ inputs.os }}
+    # macOS hosted runners are frequently out of capacity ("job was not
+    # acquired by Runner ... even after multiple attempts"). Nothing we ship
+    # to the phone depends on these desktop ksud binaries, so don't let a
+    # GitHub-side runner shortage mark the whole workflow as failed.
+    continue-on-error: ${{ inputs.os == 'macos-latest' }}
     steps:
     - uses: actions/checkout@v7
       with:
