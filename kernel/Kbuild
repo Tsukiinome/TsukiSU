@@ -150,11 +150,18 @@ ifneq ($(GIT),)
 # Try to detect Git repo intelligently
 GIT_ROOT := $(shell cd $(MDIR) && $(GIT) rev-parse --show-toplevel 2>/dev/null)
 ifneq ($(GIT_ROOT),)
-KERNEL_GIT_ROOT := $(shell cd $(srctree) && $(GIT) rev-parse --show-toplevel 2>/dev/null)
-ifneq ($(GIT_ROOT),$(KERNEL_GIT_ROOT))
-# Only set version if it's a different repo from kernel
+# TsukiSU is a monorepo: kernel/, manager/ and userspace/ all live in the
+# same repo and are built from the same commit by the same CI run, and
+# manager/build.gradle.kts and userspace/ksud/build.rs both derive their
+# own version numbers from this repo's own commit count (30000 + count).
+# Upstream only did this when KernelSU's git root differed from the
+# surrounding kernel tree's (i.e. KernelSU vendored as its own submodule
+# into someone else's device kernel source); that never applies to our
+# own LKM builds; here $(GIT_ROOT) IS this repo, so just use it directly
+# and keep KSU_VERSION in step with the Manager/ksud build number.
 $(shell cd $(GIT_ROOT) && [ -f .git/shallow ] && $(GIT) fetch --unshallow 2>/dev/null || true)
 KSU_GIT_VERSION := $(shell cd $(GIT_ROOT) && $(GIT) rev-list --count HEAD 2>/dev/null)
+ifneq ($(KSU_GIT_VERSION),)
 KSU_GIT_VERSION_VALID := 1
 $(info -- KernelSU: Git repo detected at $(GIT_ROOT))
 endif
