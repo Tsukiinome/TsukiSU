@@ -46,7 +46,14 @@ jobs:
         EXPECTED_SIZE: ${{ inputs.expected_size }}
         EXPECTED_HASH: ${{ inputs.expected_hash }}
       run: |
-        git config --global --add safe.directory /__w/KernelSU/KernelSU
+        # The container runs as a different uid than the checkout, so git
+        # refuses to touch the repo ("dubious ownership") unless its path is
+        # explicitly marked safe. This was still pointing at upstream's own
+        # checkout path (/__w/KernelSU/KernelSU) instead of this repo's own
+        # (/__w/TsukiSU/TsukiSU), so kernel/Kbuild's git-version detection was
+        # silently failing here and always falling back to KSU_VERSION=16.
+        git config --global --add safe.directory "$GITHUB_WORKSPACE"
+        git config --global --add safe.directory /__w/TsukiSU/TsukiSU
 
         cd kernel
 
