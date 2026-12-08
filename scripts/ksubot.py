@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 import sys
 from telethon import TelegramClient
 import json
@@ -8,9 +9,14 @@ API_ID = 611335
 API_HASH = "d524b414d21f4d37f08684c1df41ac9c"
 
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN")
-CHAT_ID = os.environ.get("CHAT_ID")
-MESSAGE_THREAD_ID = os.environ.get("MESSAGE_THREAD_ID")
+def _clean_env(name):
+    value = os.environ.get(name)
+    return value.strip() if value else value
+
+
+BOT_TOKEN = _clean_env("BOT_TOKEN")
+CHAT_ID = _clean_env("CHAT_ID")
+MESSAGE_THREAD_ID = _clean_env("MESSAGE_THREAD_ID")
 TITLE = os.environ.get("TITLE")
 VERSION = os.environ.get("VERSION")
 BRANCH = os.environ.get("BRANCH")
@@ -84,6 +90,15 @@ def check_environ():
     global CHAT_ID, MESSAGE_THREAD_ID
     if BOT_TOKEN is None:
         print("[-] Invalid BOT_TOKEN")
+        exit(1)
+    if not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", BOT_TOKEN):
+        print(
+            "[-] BOT_TOKEN doesn't look like a real bot token (expected "
+            "'<digits>:<rest>', got something else). Check that the "
+            "BOT_TOKEN secret contains ONLY the token itself - a common "
+            "mistake is pasting the whole message BotFather sends, with "
+            "extra lines/text around the token."
+        )
         exit(1)
     if CHAT_ID is None:
         print("[-] Invalid CHAT_ID")
