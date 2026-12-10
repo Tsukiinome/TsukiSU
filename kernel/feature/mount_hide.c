@@ -1,7 +1,9 @@
-// mount_hide: close the "orphan master:N" gap that kernel_umount's
-// per-uid module hiding leaves behind in /proc/self/mountinfo.
+// mount_hide: close the "N missing peer group IDs" / "unrepresented
+// group IDs" gap that kernel_umount's per-uid module hiding leaves
+// behind in /proc/self/mountinfo.
 //
-// --- The problem (see Duck Detector's "Mount: N missing master IDs") ---
+// --- The problem (Duck Detector's "Mount" card, "Peer group
+//     observation: Startup gap") ---
 //
 // kernel_umount.c hides module/metamodule mounts from a scanned app by
 // lazily detaching them (MNT_DETACH) from that app's own mount namespace
@@ -14,20 +16,27 @@
 // "shared:N" / "master:N" in mountinfo) from a single counter shared by
 // the whole system, not one counter per namespace. Detaching a mount
 // from one namespace doesn't un-spend the numbers it already consumed
-// elsewhere. The result: some other, perfectly ordinary mount that is
-// still visible to the app can carry a "master:N" tag (it is a slave of
-// peer group N), while the "shared:N" entry that would explain group N
-// is the very mount we just hid. A detector that cross-checks every
-// master:N against a shared:N in the same listing sees a reference to a
-// group that doesn't exist from where it's standing - that's the "N
-// missing master IDs" finding.
+// elsewhere, so those numbers simply never show up anywhere in the
+// hidden-from app's own listing - neither as a "shared:" owner nor as a
+// "master:" reference.
+//
+// A first version of this file only stripped dangling "master:N" tags
+// (entries whose peer group's "shared:N" owner had been hidden). That
+// didn't move the needle: re-scanning on-device after deploying it
+// still showed the same count, because Duck Detector's actual check is
+// broader than cross-references - it notices that some span of peer
+// group ids is simply never *represented* anywhere in the listing
+// ("Unrepresented group IDs=7"), whether or not anything still points
+// at them. Dropping orphan references alone can't close a gap in the
+// numbering itself.
 //
 // There is no way to avoid spending those numbers (the kernel always
 // will, for any mount anywhere on the system), and no way to "fill" the
 // hole with a real mount carrying a chosen id (ids aren't something we
 // get to pick). The only place left to fix this is presentation: make
-// sure a process we're hiding modules from never sees a master:N with
-// no matching shared:N in its own listing.
+// the whole id space a process sees - both mnt_id/parent_id and peer
+// group ids - a dense, gap-free sequence, as if the hidden mounts had
+// simply never existed.
 //
 // --- The fix ---
 //
@@ -38,26 +47,45 @@
 // returning the real procfs fd, we:
 //   1. read the real file ourselves (it's our own /proc/self, no
 //      special creds needed),
-//   2. do a first pass collecting every "shared:N" id actually present,
-//   3. do a second pass copying the text through unchanged, except we
-//      drop any " master:N" tag whose N never showed up in step 2,
-//   4. write the result into an anonymous shmem-backed file and hand
+//   2. pass 1: walk every line, collecting the distinct mount ids
+//      (field 1 of each line) and the distinct peer-group ids (every
+//      "shared:N" / "master:N" / "propagate_from:N" value) actually
+//      present,
+//   3. sort each of those two id sets and assign dense replacements
+//      (1, 2, 3, ... in the same relative order) - two independent
+//      mappings, because mnt_id and peer-group id are different
+//      numbering spaces in real mountinfo,
+//   4. pass 2: rewrite every line, substituting field 1 (mount id) and
+//      field 2 (parent id) through the mount-id mapping, and every
+//      shared:/master:/propagate_from: value through the group-id
+//      mapping. A parent id that doesn't map (the real parent was
+//      itself one of the hidden mounts) is replaced with the line's
+//      own new mount id - the same "a mount is its own parent"
+//      convention real mountinfo already uses for a namespace's root
+//      entry, so a re-parented orphan doesn't look like anything
+//      unusual,
+//   5. write the result into an anonymous shmem-backed file and hand
 //      that fd back instead of the real one.
 //
 // Everything here is plain, public, cross-version VFS API
 // (filp_open/kernel_read/kernel_write/shmem_file_setup/fd_install) -
 // deliberately not touching struct mount's private layout, which
 // differs across the KMIs this repo builds for (android12-5.10 through
-// android17-6.18) and would be far riskier to get wrong.
+// android17-6.18) and would be far riskier to get wrong blind.
 //
-// Fails open everywhere: any allocation failure, read error, or path
-// this doesn't recognize just falls through to the real syscall. Worst
-// case the Duck Detector finding persists; it should never be the
-// reason mountinfo stops working for an app.
+// Fails open everywhere: any allocation failure, read error, malformed
+// line, or path this doesn't recognize falls through to the real
+// syscall (or, for a single malformed line, passes that one line
+// through unchanged). Worst case the Duck Detector finding persists;
+// it should never be the reason mountinfo stops working for an app.
 //
-// NOTE: this has only been reasoned through and syntax-checked locally,
-// not yet built against a real KMI or run on a device. Needs an actual
-// Duck Detector re-scan on the emerald before we trust it.
+// NOTE: reasoned through and syntax-checked locally, not yet confirmed
+// against a fresh Duck Detector re-scan on the emerald. The first
+// version of this file (orphan-tag stripping only) built clean on all
+// 8 KMIs but did not clear the finding - that's expected per the
+// explanation above, and is exactly why this full-renumbering version
+// exists. This version still needs that same on-device confirmation
+// before we trust it.
 
 #include <linux/cred.h>
 #include <linux/fcntl.h>
@@ -68,6 +96,7 @@
 #include <linux/sched.h>
 #include <linux/shmem_fs.h>
 #include <linux/slab.h>
+#include <linux/sort.h>
 #include <linux/string.h>
 #include <linux/types.h>
 #include <linux/uaccess.h>
@@ -82,7 +111,17 @@
 // Hard caps so a weird/huge mountinfo can never turn this into an
 // unbounded kernel allocation; we just bail (fail open) past these.
 #define MOUNT_HIDE_MAX_FILE (256 * 1024)
+#define MOUNT_HIDE_MAX_MOUNTS 2048
 #define MOUNT_HIDE_MAX_GROUPS 1024
+// generous per-field width: real mnt_id/group-id values seen in the
+// wild run into 6 digits; our dense replacements are always shorter,
+// but leave slack rather than assume that.
+#define MOUNT_HIDE_MAX_DIGITS 16
+
+struct id_map_entry {
+    unsigned int old_id;
+    unsigned int new_id;
+};
 
 static bool mount_hide_should_apply(void)
 {
@@ -115,14 +154,14 @@ static bool mount_hide_is_target_path(const char *path)
     return !strcmp(path, self_path);
 }
 
-static unsigned int mount_hide_parse_uint(const char *p, int *consumed)
+static unsigned int mount_hide_parse_uint(const char *p, size_t remaining, int *consumed)
 {
     unsigned int v = 0;
     int n = 0;
 
-    while (p[n] >= '0' && p[n] <= '9') {
+    while ((size_t)n < remaining && p[n] >= '0' && p[n] <= '9') {
         // bail out of absurdly long digit runs instead of overflowing
-        if (n > 9)
+        if (n >= 9)
             break;
         v = v * 10 + (unsigned int)(p[n] - '0');
         n++;
@@ -131,77 +170,251 @@ static unsigned int mount_hide_parse_uint(const char *p, int *consumed)
     return v;
 }
 
-// Pass 1: collect every distinct "shared:N" id actually present.
-static void mount_hide_collect_shared(const char *buf, size_t len, unsigned int *ids, int *count)
-{
-    static const char needle[] = "shared:";
-    const size_t needle_len = sizeof(needle) - 1;
-    size_t i;
-    int n = 0;
+// --- small open-addressing-free id map helpers (linear scan; the few
+// hundred entries a real mountinfo has make this plenty fast for a
+// once-per-open() operation) ---
 
-    for (i = 0; i + needle_len < len && n < MOUNT_HIDE_MAX_GROUPS; i++) {
-        unsigned int id;
-        int consumed, j;
-        bool dup = false;
-
-        if (memcmp(buf + i, needle, needle_len) != 0)
-            continue;
-
-        id = mount_hide_parse_uint(buf + i + needle_len, &consumed);
-        if (!consumed)
-            continue;
-
-        for (j = 0; j < n; j++) {
-            if (ids[j] == id) {
-                dup = true;
-                break;
-            }
-        }
-        if (!dup)
-            ids[n++] = id;
-    }
-
-    *count = n;
-}
-
-static bool mount_hide_id_known(const unsigned int *ids, int count, unsigned int id)
+static int id_map_find(const struct id_map_entry *map, int count, unsigned int old_id)
 {
     int i;
 
     for (i = 0; i < count; i++) {
-        if (ids[i] == id)
-            return true;
+        if (map[i].old_id == old_id)
+            return i;
     }
-    return false;
+    return -1;
 }
 
-// Pass 2: copy buf -> out, dropping any " master:N" (or leading
-// "master:N" at line start) whose N isn't in the shared-id set. Returns
-// the number of bytes written to out (<= len).
-static size_t mount_hide_strip_orphans(const char *buf, size_t len, const unsigned int *shared_ids, int shared_count,
-                                       char *out)
+static void id_map_add_unique(struct id_map_entry *map, int *count, int cap, unsigned int old_id)
 {
-    static const char needle[] = "master:";
-    const size_t needle_len = sizeof(needle) - 1;
-    size_t i = 0, o = 0;
+    if (*count >= cap)
+        return; // past our cap: this id just won't get a dense slot
+    if (id_map_find(map, *count, old_id) >= 0)
+        return;
+    map[*count].old_id = old_id;
+    map[*count].new_id = 0; // assigned once we sort+number everything
+    (*count)++;
+}
 
-    while (i < len) {
-        size_t tag_start = (buf[i] == ' ') ? i + 1 : i;
+static int id_map_cmp(const void *a, const void *b)
+{
+    const struct id_map_entry *ea = a, *eb = b;
 
-        if (tag_start + needle_len < len && memcmp(buf + tag_start, needle, needle_len) == 0) {
-            unsigned int id;
+    if (ea->old_id < eb->old_id)
+        return -1;
+    if (ea->old_id > eb->old_id)
+        return 1;
+    return 0;
+}
+
+static void id_map_finalize(struct id_map_entry *map, int count)
+{
+    int i;
+
+    sort(map, count, sizeof(*map), id_map_cmp, NULL);
+    for (i = 0; i < count; i++)
+        map[i].new_id = (unsigned int)(i + 1);
+}
+
+// Finds the earliest "shared:"/"master:"/"propagate_from:" tag at or
+// after `start` within `line` (line_len bytes). On a match, returns the
+// offset (relative to line start) where the *digits* begin, and sets
+// *digits_len/*val; returns -1 if no tag is found in the remainder.
+static long mount_hide_find_tag(const char *line, size_t line_len, size_t start, size_t *digits_off,
+                                 int *digits_len, unsigned int *val)
+{
+    static const char *const needles[] = { "shared:", "master:", "propagate_from:" };
+    size_t i;
+
+    for (i = start; i < line_len; i++) {
+        int k;
+
+        for (k = 0; k < (int)ARRAY_SIZE(needles); k++) {
+            size_t needle_len = strlen(needles[k]);
             int consumed;
+            unsigned int id;
 
-            id = mount_hide_parse_uint(buf + tag_start + needle_len, &consumed);
-            if (consumed && !mount_hide_id_known(shared_ids, shared_count, id)) {
-                // drop the (optional leading space +) "master:N" token
-                i = tag_start + needle_len + consumed;
+            if (i + needle_len >= line_len)
                 continue;
+            if (memcmp(line + i, needles[k], needle_len) != 0)
+                continue;
+
+            id = mount_hide_parse_uint(line + i + needle_len, line_len - (i + needle_len), &consumed);
+            if (!consumed)
+                continue;
+
+            *digits_off = i + needle_len;
+            *digits_len = consumed;
+            *val = id;
+            return (long)i;
+        }
+    }
+
+    return -1;
+}
+
+// Parses the two leading whitespace-separated decimal fields of `line`
+// (mount id, then parent id). Returns false if the line doesn't look
+// like a normal mountinfo line (caller should pass it through as-is).
+static bool mount_hide_parse_leading_ids(const char *line, size_t line_len, size_t *f1_off, int *f1_len,
+                                         unsigned int *f1_val, size_t *f2_off, int *f2_len, unsigned int *f2_val)
+{
+    size_t i = 0;
+    int consumed;
+
+    *f1_off = i;
+    *f1_val = mount_hide_parse_uint(line + i, line_len - i, &consumed);
+    if (!consumed)
+        return false;
+    *f1_len = consumed;
+    i += (size_t)consumed;
+
+    if (i >= line_len || line[i] != ' ')
+        return false;
+    while (i < line_len && line[i] == ' ')
+        i++;
+
+    *f2_off = i;
+    *f2_val = mount_hide_parse_uint(line + i, line_len - i, &consumed);
+    if (!consumed)
+        return false;
+    *f2_len = consumed;
+
+    return true;
+}
+
+// Pass 1: walk every line of `buf`, collecting the distinct mount ids
+// (field 1) into `mounts` and every distinct shared:/master:/
+// propagate_from: value into `groups`.
+static void mount_hide_collect(const char *buf, size_t len, struct id_map_entry *mounts, int *mount_count,
+                                struct id_map_entry *groups, int *group_count)
+{
+    size_t line_start = 0;
+
+    while (line_start < len) {
+        const char *nl = memchr(buf + line_start, '\n', len - line_start);
+        size_t line_len = nl ? (size_t)(nl - (buf + line_start)) : (len - line_start);
+        const char *line = buf + line_start;
+        size_t f1_off, f2_off, tag_search_from;
+        int f1_len, f2_len;
+        unsigned int f1_val, f2_val;
+
+        if (mount_hide_parse_leading_ids(line, line_len, &f1_off, &f1_len, &f1_val, &f2_off, &f2_len, &f2_val)) {
+            id_map_add_unique(mounts, mount_count, MOUNT_HIDE_MAX_MOUNTS, f1_val);
+
+            tag_search_from = f2_off + (size_t)f2_len;
+            for (;;) {
+                size_t digits_off;
+                int digits_len;
+                unsigned int val;
+                long tag_off = mount_hide_find_tag(line, line_len, tag_search_from, &digits_off, &digits_len, &val);
+
+                if (tag_off < 0)
+                    break;
+                id_map_add_unique(groups, group_count, MOUNT_HIDE_MAX_GROUPS, val);
+                tag_search_from = digits_off + (size_t)digits_len;
             }
         }
 
-        out[o++] = buf[i];
-        i++;
+        line_start += line_len;
+        if (nl)
+            line_start++; // skip the '\n' itself
+    }
+}
+
+// Pass 2: rewrite `buf` into `out` (caller-sized, see mount_hide_try_serve
+// for the sizing rationale), substituting field 1/2 and every peer-group
+// tag through the now-finalized dense maps. Returns bytes written.
+static size_t mount_hide_rewrite(const char *buf, size_t len, const struct id_map_entry *mounts, int mount_count,
+                                  const struct id_map_entry *groups, int group_count, char *out, size_t out_cap)
+{
+    size_t line_start = 0, o = 0;
+
+    while (line_start < len) {
+        const char *nl = memchr(buf + line_start, '\n', len - line_start);
+        size_t line_len = nl ? (size_t)(nl - (buf + line_start)) : (len - line_start);
+        const char *line = buf + line_start;
+        size_t f1_off, f2_off, cursor;
+        int f1_len, f2_len;
+        unsigned int f1_val, f2_val;
+        bool parsed;
+        int new_f1_idx;
+
+        parsed = mount_hide_parse_leading_ids(line, line_len, &f1_off, &f1_len, &f1_val, &f2_off, &f2_len, &f2_val);
+        new_f1_idx = parsed ? id_map_find(mounts, mount_count, f1_val) : -1;
+
+        if (!parsed || new_f1_idx < 0) {
+            // couldn't parse this line, or it overflowed our id cap:
+            // pass it through byte-for-byte rather than guess.
+            if (o + line_len > out_cap)
+                break;
+            memcpy(out + o, line, line_len);
+            o += line_len;
+            goto next_line;
+        }
+
+        {
+            unsigned int new_f1 = mounts[new_f1_idx].new_id;
+            int new_f2_idx = id_map_find(mounts, mount_count, f2_val);
+            // orphan parent (the real parent was hidden): re-parent to
+            // ourselves, same convention mountinfo already uses for a
+            // namespace's root entry.
+            unsigned int new_f2 = new_f2_idx >= 0 ? mounts[new_f2_idx].new_id : new_f1;
+            int written;
+
+            if (o + MOUNT_HIDE_MAX_DIGITS * 2 + 2 > out_cap)
+                break;
+            written = snprintf(out + o, MOUNT_HIDE_MAX_DIGITS, "%u", new_f1);
+            o += (size_t)written;
+            out[o++] = ' ';
+            written = snprintf(out + o, MOUNT_HIDE_MAX_DIGITS, "%u", new_f2);
+            o += (size_t)written;
+        }
+
+        cursor = f2_off + (size_t)f2_len;
+        for (;;) {
+            size_t digits_off;
+            int digits_len;
+            unsigned int val;
+            long tag_off = mount_hide_find_tag(line, line_len, cursor, &digits_off, &digits_len, &val);
+            size_t copy_upto = tag_off >= 0 ? digits_off : line_len;
+            size_t copy_len = copy_upto - cursor;
+
+            if (o + copy_len > out_cap)
+                goto overflow;
+            memcpy(out + o, line + cursor, copy_len);
+            o += copy_len;
+
+            if (tag_off < 0)
+                break;
+
+            {
+                int idx = id_map_find(groups, group_count, val);
+                unsigned int new_val = idx >= 0 ? groups[idx].new_id : val;
+                int written;
+
+                if (o + MOUNT_HIDE_MAX_DIGITS > out_cap)
+                    goto overflow;
+                written = snprintf(out + o, MOUNT_HIDE_MAX_DIGITS, "%u", new_val);
+                o += (size_t)written;
+            }
+
+            cursor = digits_off + (size_t)digits_len;
+        }
+
+    next_line:
+        if (nl) {
+            if (o + 1 > out_cap)
+                break;
+            out[o++] = '\n';
+        }
+        line_start += line_len;
+        if (nl)
+            line_start++;
+        continue;
+
+    overflow:
+        break;
     }
 
     return o;
@@ -288,33 +501,43 @@ static int mount_hide_install_shadow_fd(const char *data, size_t len, int openat
 // "didn't handle it, caller should fall back to the real syscall".
 static long mount_hide_try_serve(const char *path, int openat_flags)
 {
-    char *raw = NULL, *scrubbed = NULL;
-    unsigned int *shared_ids = NULL;
-    size_t raw_len = 0, scrubbed_len;
-    int shared_count = 0;
+    char *raw = NULL, *renumbered = NULL;
+    struct id_map_entry *mounts = NULL, *groups = NULL;
+    size_t raw_len = 0, renumbered_len, out_cap;
+    int mount_count = 0, group_count = 0;
     long ret = -1;
 
     raw = mount_hide_slurp(path, &raw_len);
     if (!raw)
         goto out;
 
-    shared_ids = kmalloc_array(MOUNT_HIDE_MAX_GROUPS, sizeof(*shared_ids), GFP_KERNEL);
-    if (!shared_ids)
+    mounts = kmalloc_array(MOUNT_HIDE_MAX_MOUNTS, sizeof(*mounts), GFP_KERNEL);
+    groups = kmalloc_array(MOUNT_HIDE_MAX_GROUPS, sizeof(*groups), GFP_KERNEL);
+    if (!mounts || !groups)
         goto out;
 
-    scrubbed = kvmalloc(raw_len, GFP_KERNEL);
-    if (!scrubbed)
+    mount_hide_collect(raw, raw_len, mounts, &mount_count, groups, &group_count);
+    id_map_finalize(mounts, mount_count);
+    id_map_finalize(groups, group_count);
+
+    // dense replacements are always <= the original digit counts in
+    // practice, but give every field generous standalone slack rather
+    // than assume that.
+    out_cap = raw_len + (size_t)(mount_count + group_count) * MOUNT_HIDE_MAX_DIGITS + MOUNT_HIDE_MAX_FILE / 16;
+    renumbered = kvmalloc(out_cap, GFP_KERNEL);
+    if (!renumbered)
         goto out;
 
-    mount_hide_collect_shared(raw, raw_len, shared_ids, &shared_count);
-    scrubbed_len = mount_hide_strip_orphans(raw, raw_len, shared_ids, shared_count, scrubbed);
+    renumbered_len =
+        mount_hide_rewrite(raw, raw_len, mounts, mount_count, groups, group_count, renumbered, out_cap);
 
-    ret = mount_hide_install_shadow_fd(scrubbed, scrubbed_len, openat_flags);
+    ret = mount_hide_install_shadow_fd(renumbered, renumbered_len, openat_flags);
 
 out:
     kvfree(raw);
-    kfree(shared_ids);
-    kvfree(scrubbed);
+    kfree(mounts);
+    kfree(groups);
+    kvfree(renumbered);
     return ret;
 }
 
@@ -334,6 +557,16 @@ long __nocfi ksu_hook_openat(int orig_nr, const struct pt_regs *regs)
 
     if (!mount_hide_is_target_path(path))
         goto use_real_syscall;
+
+    // Deliberately a plain pr_info, not pr_debug: this only fires for
+    // the rare mountinfo-of-a-hidden-process open, so it's cheap, and
+    // being able to `dmesg | grep mount_hide` and see whether this
+    // actually fired for a given scan is the fastest way to tell
+    // "the rewrite didn't help" apart from "this hook never ran here"
+    // when testing on-device. Safe to downgrade to pr_debug later once
+    // this is confirmed working.
+    pr_info("mount_hide: serving %s for comm=%s pid=%d uid=%d\n", path, current->comm, current->pid,
+            current_uid().val);
 
     ret = mount_hide_try_serve(path, openat_flags);
     if (ret >= 0)
