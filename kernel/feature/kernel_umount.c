@@ -34,6 +34,13 @@ static int kernel_umount_feature_set(u64 value)
     return 0;
 }
 
+// mount_hide.c needs this to keep its "should this process even see
+// hidden modules" check exactly in sync with this file's own gating.
+bool ksu_kernel_umount_is_enabled(void)
+{
+    return ksu_kernel_umount_enabled;
+}
+
 static const struct ksu_feature_handler kernel_umount_handler = {
     .feature_id = KSU_FEATURE_KERNEL_UMOUNT,
     .name = "kernel_umount",

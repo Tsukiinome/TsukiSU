@@ -102,6 +102,7 @@
 #include <linux/uaccess.h>
 
 #include "arch.h"
+#include "feature/kernel_umount.h"
 #include "feature/mount_hide.h"
 #include "hook/syscall_hook.h"
 #include "klog.h" // IWYU pragma: keep
@@ -129,12 +130,24 @@ static bool mount_hide_should_apply(void)
 
     if (!ksu_module_mounted)
         return false;
+    if (!ksu_kernel_umount_is_enabled())
+        return false;
 
     uid = current_uid().val;
     if (!is_appuid(uid) && uid != WEBVIEW_ZYGOTE_UID && !is_isolated_process(uid))
         return false;
 
-    return ksu_uid_should_umount(uid);
+    // Mirror kernel_umount.c's own gating exactly: isolated processes are
+    // always hidden-from, bypassing the should_umount policy check. This
+    // matters in practice - the previous, narrower condition here meant
+    // mount_hide never fired for isolated helper processes even though
+    // kernel_umount.c was hiding modules from them all along (confirmed
+    // on-device: dmesg showed zero mount_hide hits across a full scan
+    // that still exercised the real hiding path).
+    if (!ksu_uid_should_umount(uid) && !is_isolated_process(uid))
+        return false;
+
+    return true;
 }
 
 // True if `path` is exactly "/proc/self/mountinfo" or
