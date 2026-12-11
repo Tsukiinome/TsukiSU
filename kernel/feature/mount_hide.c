@@ -124,30 +124,38 @@ struct id_map_entry {
     unsigned int new_id;
 };
 
-static bool mount_hide_should_apply(void)
+// Cheap pre-check: is this process even in the category kernel_umount.c
+// ever hides modules from (ignoring the per-uid should_umount policy,
+// which needs its own lookup)? Checked before we bother copying/comparing
+// the openat() path string from userspace, so this stays fast for every
+// other process on the system.
+static bool mount_hide_uid_in_scope(uid_t uid)
 {
-    uid_t uid;
-
     if (!ksu_module_mounted)
         return false;
     if (!ksu_kernel_umount_is_enabled())
         return false;
 
-    uid = current_uid().val;
     if (!is_appuid(uid) && uid != WEBVIEW_ZYGOTE_UID && !is_isolated_process(uid))
         return false;
 
-    // Mirror kernel_umount.c's own gating exactly: isolated processes are
-    // always hidden-from, bypassing the should_umount policy check. This
-    // matters in practice - the previous, narrower condition here meant
-    // mount_hide never fired for isolated helper processes even though
-    // kernel_umount.c was hiding modules from them all along (confirmed
-    // on-device: dmesg showed zero mount_hide hits across a full scan
-    // that still exercised the real hiding path).
-    if (!ksu_uid_should_umount(uid) && !is_isolated_process(uid))
+    return true;
+}
+
+// Full decision, mirroring kernel_umount.c's own gating exactly: isolated
+// processes are always hidden-from, bypassing the should_umount policy
+// check. That bypass matters in practice - an earlier version of this
+// check required should_umount on its own, so mount_hide never fired for
+// isolated helper processes even though kernel_umount.c was hiding
+// modules from them all along (confirmed on-device: dmesg showed zero
+// mount_hide hits across a full scan that still exercised the real
+// hiding path).
+static bool mount_hide_should_apply(uid_t uid)
+{
+    if (!mount_hide_uid_in_scope(uid))
         return false;
 
-    return true;
+    return ksu_uid_should_umount(uid) || is_isolated_process(uid);
 }
 
 // True if `path` is exactly "/proc/self/mountinfo" or
@@ -559,9 +567,12 @@ long __nocfi ksu_hook_openat(int orig_nr, const struct pt_regs *regs)
     const char __user *filename_user = (const char __user *)PT_REGS_PARM2(regs);
     int openat_flags = (int)PT_REGS_PARM3(regs);
     char path[64];
+    uid_t uid = current_uid().val;
     long ret;
 
-    if (!mount_hide_should_apply())
+    // Cheap category check first (no userspace copy) so this stays fast
+    // for every process mount_hide could never apply to.
+    if (!mount_hide_uid_in_scope(uid))
         goto use_real_syscall;
 
     if (strncpy_from_user(path, filename_user, sizeof(path)) < 0)
@@ -571,19 +582,30 @@ long __nocfi ksu_hook_openat(int orig_nr, const struct pt_regs *regs)
     if (!mount_hide_is_target_path(path))
         goto use_real_syscall;
 
-    // Deliberately a plain pr_info, not pr_debug: this only fires for
-    // the rare mountinfo-of-a-hidden-process open, so it's cheap, and
-    // being able to `dmesg | grep mount_hide` and see whether this
-    // actually fired for a given scan is the fastest way to tell
-    // "the rewrite didn't help" apart from "this hook never ran here"
-    // when testing on-device. Safe to downgrade to pr_debug later once
-    // this is confirmed working.
-    pr_info("mount_hide: serving %s for comm=%s pid=%d uid=%d\n", path, current->comm, current->pid,
-            current_uid().val);
-
-    ret = mount_hide_try_serve(path, openat_flags);
-    if (ret >= 0)
-        return ret;
+    // Deliberately a plain pr_info, not pr_debug, and logged as soon as
+    // the path matches - BEFORE the should_umount policy decision - so
+    // `dmesg | grep mount_hide` on-device can tell apart three distinct
+    // failure modes instead of just "it didn't work":
+    //   - nothing logged at all: this hook never even saw the open() for
+    //     the process being scanned (wrong pid/path, compat-task skip,
+    //     or an old build without this fix is still running);
+    //   - logged with apply=0: the path matched but the gating decision
+    //     (should_umount || isolated) said no, so kernel_umount.c itself
+    //     wouldn't be hiding anything from this exact process either;
+    //   - logged with apply=1 but the Duck Detector finding persists:
+    //     the hook fires and serves, so the bug is in the rewrite logic
+    //     itself, not in whether we got invoked.
+    // Safe to drop back to pr_debug once this is confirmed working.
+    if (mount_hide_should_apply(uid)) {
+        pr_info("mount_hide: serving %s for comm=%s pid=%d uid=%d apply=1\n", path, current->comm,
+                current->pid, uid);
+        ret = mount_hide_try_serve(path, openat_flags);
+        if (ret >= 0)
+            return ret;
+    } else {
+        pr_info("mount_hide: matched %s for comm=%s pid=%d uid=%d apply=0\n", path, current->comm,
+                current->pid, uid);
+    }
 
 use_real_syscall:
     return ksu_syscall_table[orig_nr](regs);
