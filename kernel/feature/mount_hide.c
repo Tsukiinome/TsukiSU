@@ -86,6 +86,31 @@
 // explanation above, and is exactly why this full-renumbering version
 // exists. This version still needs that same on-device confirmation
 // before we trust it.
+//
+// --- Cross-process reads ---
+//
+// On-device testing of the full-renumbering version confirmed (via a
+// dmesg diagnostic) that this hook never saw the open() at all during a
+// scan, even though the kernel is genuinely running the new build. The
+// next Duck Detector report explains why: the actual "peer group gap"
+// check reads *another process's* mountinfo, not its own - its own
+// report shows e.g. "Cross-process mount ID /mnt: app_zygote=29825,
+// app=21811, equal=false", and groups the finding under an "app
+// zygote"/"NativeTest" section that runs its own early helper process.
+// So the open() in question is "/proc/<some other pid>/mountinfo", and
+// gating on current_uid() (the *reading* process) never matches,
+// because the reading process itself might not be one kernel_umount
+// hides anything from - it's the *target* pid's own uid that decides
+// whether kernel_umount hid modules from that other process's
+// namespace, which is what actually has the gap.
+//
+// Fixed by resolving the uid from the path's own pid (or current's own
+// tgid, for "self") via find_task_by_vpid(), and running the exact same
+// should-we-hide decision against *that* uid instead of the reader's.
+// The real file we end up reading (via filp_open on the same path) is
+// still whatever procfs resolves it to - that target process's own
+// mountinfo - so the collect/rewrite logic itself needed no changes,
+// only the decision of whether to intercept in the first place.
 
 #include <linux/cred.h>
 #include <linux/fcntl.h>
@@ -93,6 +118,7 @@
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/kernel.h>
+#include <linux/pid.h>
 #include <linux/sched.h>
 #include <linux/shmem_fs.h>
 #include <linux/slab.h>
@@ -158,23 +184,6 @@ static bool mount_hide_should_apply(uid_t uid)
     return ksu_uid_should_umount(uid) || is_isolated_process(uid);
 }
 
-// True if `path` is exactly "/proc/self/mountinfo" or
-// "/proc/<our-own-tgid>/mountinfo".
-static bool mount_hide_is_target_path(const char *path)
-{
-    char self_path[40];
-    size_t len;
-
-    if (!strcmp(path, "/proc/self/mountinfo"))
-        return true;
-
-    len = snprintf(self_path, sizeof(self_path), "/proc/%d/mountinfo", current->tgid);
-    if (len >= sizeof(self_path))
-        return false;
-
-    return !strcmp(path, self_path);
-}
-
 static unsigned int mount_hide_parse_uint(const char *p, size_t remaining, int *consumed)
 {
     unsigned int v = 0;
@@ -189,6 +198,53 @@ static unsigned int mount_hide_parse_uint(const char *p, size_t remaining, int *
     }
     *consumed = n;
     return v;
+}
+
+// If `path` is exactly "/proc/self/mountinfo" or "/proc/<pid>/mountinfo"
+// for some pid visible in our pid namespace, resolves it to the uid of
+// the TARGET task (not necessarily the calling/reading process) and
+// returns true. Leaves *out_uid untouched and returns false otherwise.
+//
+// This has to be the target's uid, not current_uid(): the whole reason
+// this function exists is that the actual scanner reads another
+// process's mountinfo cross-process (see the file header's "Cross-
+// process reads" note) - gating on the reader's own uid never saw that
+// open() at all.
+static bool mount_hide_resolve_target_uid(const char *path, uid_t *out_uid)
+{
+    const char *p;
+    pid_t target_pid;
+    struct task_struct *task;
+    int consumed;
+    size_t remaining;
+
+    if (!strcmp(path, "/proc/self/mountinfo")) {
+        *out_uid = current_uid().val;
+        return true;
+    }
+
+    if (strncmp(path, "/proc/", 6) != 0)
+        return false;
+    p = path + 6;
+    if (*p < '0' || *p > '9')
+        return false;
+
+    remaining = strlen(p);
+    target_pid = (pid_t)mount_hide_parse_uint(p, remaining, &consumed);
+    if (consumed <= 0)
+        return false;
+    if (strcmp(p + consumed, "/mountinfo") != 0)
+        return false;
+
+    rcu_read_lock();
+    task = find_task_by_vpid(target_pid);
+    if (!task) {
+        rcu_read_unlock();
+        return false;
+    }
+    *out_uid = task_uid(task).val;
+    rcu_read_unlock();
+    return true;
 }
 
 // --- small open-addressing-free id map helpers (linear scan; the few
@@ -567,44 +623,51 @@ long __nocfi ksu_hook_openat(int orig_nr, const struct pt_regs *regs)
     const char __user *filename_user = (const char __user *)PT_REGS_PARM2(regs);
     int openat_flags = (int)PT_REGS_PARM3(regs);
     char path[64];
-    uid_t uid = current_uid().val;
+    uid_t target_uid;
     long ret;
 
-    // Cheap category check first (no userspace copy) so this stays fast
-    // for every process mount_hide could never apply to.
-    if (!mount_hide_uid_in_scope(uid))
+    // Cheap global check first (no userspace copy): nothing to do if no
+    // module is mounted, or the feature is off, regardless of who's
+    // asking or about which pid.
+    if (!ksu_module_mounted || !ksu_kernel_umount_is_enabled())
         goto use_real_syscall;
 
     if (strncpy_from_user(path, filename_user, sizeof(path)) < 0)
         goto use_real_syscall;
     path[sizeof(path) - 1] = '\0';
 
-    if (!mount_hide_is_target_path(path))
+    // Deliberately resolved from the path's own pid, not current_uid():
+    // see the file header's "Cross-process reads" note. A plain string
+    // that isn't a mountinfo path at all (the overwhelming majority of
+    // opens) is rejected here too, cheaply.
+    if (!mount_hide_resolve_target_uid(path, &target_uid))
         goto use_real_syscall;
 
     // Deliberately a plain pr_info, not pr_debug, and logged as soon as
-    // the path matches - BEFORE the should_umount policy decision - so
-    // `dmesg | grep mount_hide` on-device can tell apart three distinct
-    // failure modes instead of just "it didn't work":
-    //   - nothing logged at all: this hook never even saw the open() for
-    //     the process being scanned (wrong pid/path, compat-task skip,
-    //     or an old build without this fix is still running);
-    //   - logged with apply=0: the path matched but the gating decision
-    //     (should_umount || isolated) said no, so kernel_umount.c itself
-    //     wouldn't be hiding anything from this exact process either;
+    // the path resolves to a target uid - BEFORE the should_umount
+    // policy decision - so `dmesg | grep mount_hide` on-device can tell
+    // apart three distinct failure modes instead of just "it didn't
+    // work":
+    //   - nothing logged at all: this hook never even saw an open() for
+    //     any mountinfo path (wrong build still running, or the real
+    //     open happens through some path/syscall this doesn't cover);
+    //   - logged with apply=0: the path resolved to a target process,
+    //     but the gating decision (should_umount || isolated) said no
+    //     for that pid's uid, so kernel_umount.c itself wouldn't be
+    //     hiding anything from it either;
     //   - logged with apply=1 but the Duck Detector finding persists:
     //     the hook fires and serves, so the bug is in the rewrite logic
     //     itself, not in whether we got invoked.
     // Safe to drop back to pr_debug once this is confirmed working.
-    if (mount_hide_should_apply(uid)) {
-        pr_info("mount_hide: serving %s for comm=%s pid=%d uid=%d apply=1\n", path, current->comm,
-                current->pid, uid);
+    if (mount_hide_should_apply(target_uid)) {
+        pr_info("mount_hide: serving %s for reader_comm=%s reader_pid=%d reader_uid=%d target_uid=%d apply=1\n",
+                path, current->comm, current->pid, current_uid().val, target_uid);
         ret = mount_hide_try_serve(path, openat_flags);
         if (ret >= 0)
             return ret;
     } else {
-        pr_info("mount_hide: matched %s for comm=%s pid=%d uid=%d apply=0\n", path, current->comm,
-                current->pid, uid);
+        pr_info("mount_hide: matched %s for reader_comm=%s reader_pid=%d reader_uid=%d target_uid=%d apply=0\n",
+                path, current->comm, current->pid, current_uid().val, target_uid);
     }
 
 use_real_syscall:
