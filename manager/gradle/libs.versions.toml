@@ -1,6 +1,6 @@
 [versions]
 agp = "9.5.3"
-kotlin = "2.5.0"
+kotlin = "2.4.20"
 compose-bom = "2026.12.00"
 lifecycle = "2.11.1"
 activity-compose = "1.13.0"

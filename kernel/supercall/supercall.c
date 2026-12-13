@@ -257,11 +257,7 @@ void __init ksu_supercalls_init(void)
 
 void __exit ksu_supercalls_exit(void)
 {
-    if (sulog_buf_ptr) {
-        memzero_explicit(sulog_buf_ptr, SULOG_BUFSIZ);
-        kfree(sulog_buf_ptr);
-        sulog_buf_ptr = NULL;
-    }
+    tiny_sulog_exit_heap();
 
     unregister_kprobe(&reboot_kp);
     ksu_supercall_cleanup_state();
