@@ -161,7 +161,7 @@ fun ColorPaletteScreenMaterial(
                         add(0 to defaultSeed)
                         keyColorOptions.forEach { add(it to Color(it)) }
                     }
-                    seeds.map { [key, seed] ->
+                    seeds.map { (key, seed) ->
                         async {
                             key to computeColorButtonPalette(
                                 seedColor = seed,
@@ -237,7 +237,7 @@ fun ColorPaletteScreenMaterial(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)
                         ) {
-                            rowOptions.forEachIndexed { index, [modes, label] ->
+                            rowOptions.forEachIndexed { index, (modes, label) ->
                                 ExpressiveToggleButton(
                                     checked = currentColorMode in modes,
                                     onCheckedChange = {

@@ -119,8 +119,6 @@ fun ColorPaletteScreenMiuix(
 
     val context = LocalContext.current
 
-    val context = LocalContext.current
-
     Scaffold(
         topBar = {
             GlassTopAppBar(
