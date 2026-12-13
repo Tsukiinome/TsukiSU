@@ -44,7 +44,7 @@ fun getGitShortHash(): String {
  * that part is upstream's own commit-count/hash, not a version bump.
  */
 fun getVersionName(): String {
-    val versionFile = rootProject.file("kowsu_version.txt")
+    val versionFile = rootProject.file("../kowsu_version.txt")
     val raw = versionFile.readText().trim()
     val parts = raw.removePrefix("v").split(".")
     require(parts.size == 3) {
