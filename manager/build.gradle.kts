@@ -20,16 +20,29 @@ fun getGitCommitCount(): Int {
     return process.inputStream.bufferedReader().use { it.readText().trim().toInt() }
 }
 
-fun getGitDescribe(): String {
-    val process = Runtime.getRuntime().exec(arrayOf("git", "describe", "--tags", "--always"))
-    return process.inputStream.bufferedReader().use { it.readText().trim() }
-}
-
 fun getVersionCode(): Int {
     val commitCount = getGitCommitCount()
     return 30000 + commitCount
 }
 
+/**
+ * TsukiSU's version name tracks upstream KowSU's own version tag (vMAJOR.MINOR.PATCH),
+ * offset by +1 on the major number, so a glance at the two filenames side by side shows
+ * they're in sync without the two projects sharing a numbering scheme outright.
+ *
+ * `kowsu_version.txt` (repo root) holds the MAJOR.MINOR.PATCH of the upstream KowSU
+ * version we last synced against (e.g. upstream tag "v3.3.2-33-g05fa1d8f" -> "3.3.2").
+ * Update that file by hand whenever upstream bumps its version tag; this function does
+ * the rest. It intentionally ignores upstream's own "-NN-gHASH" describe suffix, since
+ * that part is upstream's own commit-count/hash, not a version bump.
+ */
 fun getVersionName(): String {
-    return getGitDescribe()
+    val versionFile = rootProject.file("kowsu_version.txt")
+    val raw = versionFile.readText().trim()
+    val parts = raw.removePrefix("v").split(".")
+    require(parts.size == 3) {
+        "kowsu_version.txt must contain MAJOR.MINOR.PATCH (e.g. \"3.3.2\"), got \"$raw\""
+    }
+    val (major, minor, patch) = parts.map { it.toInt() }
+    return "v${major + 1}.$minor.$patch"
 }
