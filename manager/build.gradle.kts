@@ -25,10 +25,17 @@ fun getVersionCode(): Int {
     return 30000 + commitCount
 }
 
+fun getGitShortHash(): String {
+    val process = Runtime.getRuntime().exec(arrayOf("git", "rev-parse", "--short=8", "HEAD"))
+    return process.inputStream.bufferedReader().use { it.readText().trim() }
+}
+
 /**
  * TsukiSU's version name tracks upstream KowSU's own version tag (vMAJOR.MINOR.PATCH),
  * offset by +1 on the major number, so a glance at the two filenames side by side shows
- * they're in sync without the two projects sharing a numbering scheme outright.
+ * they're in sync without the two projects sharing a numbering scheme outright. The short
+ * commit hash is kept too (as "-gHASH", same shape as `git describe`'s own suffix) so a
+ * specific build is still traceable to an exact commit.
  *
  * `kowsu_version.txt` (repo root) holds the MAJOR.MINOR.PATCH of the upstream KowSU
  * version we last synced against (e.g. upstream tag "v3.3.2-33-g05fa1d8f" -> "3.3.2").
@@ -44,5 +51,5 @@ fun getVersionName(): String {
         "kowsu_version.txt must contain MAJOR.MINOR.PATCH (e.g. \"3.3.2\"), got \"$raw\""
     }
     val (major, minor, patch) = parts.map { it.toInt() }
-    return "v${major + 1}.$minor.$patch"
+    return "v${major + 1}.$minor.$patch-g${getGitShortHash()}"
 }
