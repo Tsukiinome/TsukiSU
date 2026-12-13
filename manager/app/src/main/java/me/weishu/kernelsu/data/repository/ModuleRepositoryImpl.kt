@@ -8,9 +8,10 @@ import me.weishu.kernelsu.ksuApp
 import me.weishu.kernelsu.ui.util.isNetworkAvailable
 import me.weishu.kernelsu.ui.util.listModules
 import me.weishu.kernelsu.ui.util.module.sanitizeVersionString
+import me.weishu.kernelsu.ui.util.readJson
+import okhttp3.CacheControl
 import okhttp3.Request
 import org.json.JSONArray
-import org.json.JSONObject
 
 class ModuleRepositoryImpl : ModuleRepository {
 
@@ -20,7 +21,7 @@ class ModuleRepositoryImpl : ModuleRepository {
 
     override suspend fun getModules(): Result<List<Module>> = withContext(Dispatchers.IO) {
         runCatching {
-            val result = listModules()
+            val result = listModules(requireSuccess = true)
             val array = JSONArray(result)
             (0 until array.length())
                 .asSequence()
@@ -57,22 +58,10 @@ class ModuleRepositoryImpl : ModuleRepository {
                 return@runCatching ModuleUpdateInfo.Empty
             }
 
-            val url = module.updateJson
-            val response = ksuApp.okhttpClient.newCall(
-                Request.Builder().url(url).build()
-            ).execute()
-
-            val result = if (response.isSuccessful) {
-                response.body.string()
-            } else {
-                ""
-            }
-
-            if (result.isEmpty()) {
-                return@runCatching ModuleUpdateInfo.Empty
-            }
-
-            val updateJson = JSONObject(result)
+            val request = Request.Builder().url(module.updateJson)
+                .cacheControl(CacheControl.Builder().noCache().build())
+                .build()
+            val updateJson = ksuApp.updateHttpClient.newCall(request).readJson(timeoutMillis = 5_000)
             var version = updateJson.optString("version", "")
             version = sanitizeVersionString(version)
             val versionCode = updateJson.optInt("versionCode", 0)
