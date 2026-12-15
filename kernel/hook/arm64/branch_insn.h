@@ -60,10 +60,16 @@ __weak s32 aarch64_get_branch_offset(u32 insn)
  * - preserves instruction type (e.g., 'BL' becomes a 'BL' to the hook, and 'B' becomes a 'B' to the hook).
  * 
  */
+struct arm64_branch_patch_site {
+	uintptr_t callsite;
+	uint32_t orig_insn;
+	bool patched;
+};
+
 #define BRANCH_TYPE_B		1
 #define BRANCH_TYPE_BL		2
 #define BRANCH_TYPE_B_OR_BL	3
-static noinline int arm64_branch_patch(uintptr_t target_callsite, ptrdiff_t target_width, uintptr_t symbol_addr, uintptr_t hook_addr, uint8_t type)
+static noinline int arm64_branch_patch_record(uintptr_t target_callsite, ptrdiff_t target_width, uintptr_t symbol_addr, uintptr_t hook_addr, uint8_t type, struct arm64_branch_patch_site *site)
 {
 	if (!target_callsite || !symbol_addr) {
 		pr_info("%s: no callsite or symbol addr specified!\n", __func__);
@@ -137,6 +143,12 @@ start_scan:
 	int res = aarch64_insn_patch_text(arr_addr, arr_insn, 1);
 	pr_info("%s: patched callsite: 0x%lx ret: %d\n", __func__, curr_addr, res);
 
+	if (!res && site) {
+		site->callsite = curr_addr;
+		site->orig_insn = raw_instruction;
+		site->patched = true;
+	}
+
 	return res;
 
 step_up:
@@ -146,6 +158,32 @@ step_up:
 bail:
 	pr_info("%s: callsite instruction not found!\n", __func__);
 	return -ENOENT;
+}
+
+static inline int arm64_branch_patch(uintptr_t target_callsite, ptrdiff_t target_width, uintptr_t symbol_addr, uintptr_t hook_addr, uint8_t type)
+{
+	return arm64_branch_patch_record(target_callsite, target_width, symbol_addr, hook_addr, type, NULL);
+}
+
+static noinline int arm64_branch_unpatch(struct arm64_branch_patch_site *site)
+{
+	if (!site || !site->patched || !site->callsite)
+		return 0;
+
+	might_sleep();
+
+	void *arr_addr[] = { (void *)site->callsite };
+	uint32_t arr_insn[] = { site->orig_insn };
+
+	int res = aarch64_insn_patch_text(arr_addr, arr_insn, 1);
+	pr_info("%s: restored callsite: 0x%lx ret: %d\n", __func__, site->callsite, res);
+	if (!res) {
+		site->patched = false;
+		site->callsite = 0;
+		site->orig_insn = 0;
+	}
+
+	return res;
 }
 
 /**
@@ -170,6 +208,11 @@ static inline int arm64_b_patch(uintptr_t target_callsite, ptrdiff_t target_widt
 static inline int arm64_bl_patch(uintptr_t target_callsite, ptrdiff_t target_width, uintptr_t symbol_addr, uintptr_t hook_addr)
 {
 	return arm64_branch_patch(target_callsite, target_width, symbol_addr, hook_addr, BRANCH_TYPE_BL);
+}
+
+static inline int arm64_bl_patch_save(uintptr_t target_callsite, ptrdiff_t target_width, uintptr_t symbol_addr, uintptr_t hook_addr, struct arm64_branch_patch_site *site)
+{
+	return arm64_branch_patch_record(target_callsite, target_width, symbol_addr, hook_addr, BRANCH_TYPE_BL, site);
 }
 
 /**

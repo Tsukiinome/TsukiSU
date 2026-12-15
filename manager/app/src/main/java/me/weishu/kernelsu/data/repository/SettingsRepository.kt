@@ -6,6 +6,7 @@ interface SettingsRepository {
     var checkModuleUpdate: Boolean
     var themeMode: Int
     var miuixMonet: Boolean
+    var miuixPureBlack: Boolean
     var keyColor: Int
     var colorStyle: String
     var colorSpec: String
@@ -18,7 +19,6 @@ interface SettingsRepository {
     var pagerInterceptionMode: Int
     var enableBlur: Boolean
     var enableFloatingBottomBar: Boolean
-    var enableFloatingBottomBarBlur: Boolean
     var enableNavigationBadge: Boolean
     var navigationRailExpanded: Boolean
     var pageScale: Float

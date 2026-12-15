@@ -24,8 +24,8 @@ import top.yukonga.miuix.kmp.utils.springAnimateToPage
 class MainPagerState(
     val pagerState: PagerState,
     private val coroutineScope: CoroutineScope,
-    private val animatePageChanges: Boolean,
     initialPage: Int = pagerState.currentPage,
+    private val animatePageChanges: () -> Boolean,
 ) {
     var selectedPage by mutableIntStateOf(initialPage)
         private set
@@ -51,7 +51,7 @@ class MainPagerState(
         navJob = coroutineScope.launch {
             val myJob = coroutineContext.job
             try {
-                if (animatePageChanges) {
+                if (animatePageChanges()) {
                     pagerState.springAnimateToPage(targetIndex)
                 } else {
                     pagerState.scrollToPage(targetIndex)
@@ -79,11 +79,12 @@ class MainPagerState(
 fun rememberMainPagerState(
     pagerState: PagerState,
     coroutineScope: CoroutineScope = rememberCoroutineScope(),
-    animatePageChanges: Boolean = true,
     initialPage: Int = pagerState.currentPage,
+    animatePageChanges: () -> Boolean = { true },
 ): MainPagerState {
-    return remember(pagerState, coroutineScope, animatePageChanges) {
-        MainPagerState(pagerState, coroutineScope, animatePageChanges, initialPage)
+    val latest = androidx.compose.runtime.rememberUpdatedState(animatePageChanges)
+    return remember(pagerState, coroutineScope) {
+        MainPagerState(pagerState, coroutineScope, initialPage) { latest.value() }
     }
 }
 
@@ -127,16 +128,5 @@ fun BottomBar(
     when (LocalUiMode.current) {
         UiMode.Miuix -> BottomBarMiuix(blurBackdrop, backdrop, navigationBadge, modifier)
         UiMode.Material -> BottomBarMaterial(navigationBadge)
-    }
-}
-
-@Composable
-fun SideRail(
-    navigationBadge: NavigationBadgeState,
-    modifier: Modifier = Modifier,
-) {
-    when (LocalUiMode.current) {
-        UiMode.Miuix -> NavigationRailMiuix(navigationBadge, modifier)
-        UiMode.Material -> NavigationRailMaterial(navigationBadge, modifier)
     }
 }

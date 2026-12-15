@@ -10,25 +10,42 @@
  * published by the Free Software Foundation.
  *
  */
-#pragma once
-#ifndef __KSU_H_SLOW_AVC_AUDIT_HOOK
-#define __KSU_H_SLOW_AVC_AUDIT_HOOK
-
+#include <linux/atomic.h>
+#include <linux/delay.h>
 #include <linux/kallsyms.h>
+#include <linux/rcupdate.h>
+#include <linux/security.h>
+#include <linux/version.h>
 #include "avc.h"
-#include "selinux/selinux.h"
 
-static bool ksu_avc_spoof_enabled;
+#include "feature/avc_spoof.h"
+#include "policy/feature.h"
+#include "klog.h" // IWYU pragma: keep
+#include "runtime/ksud_boot.h"
+#include "infra/seccomp_cache.h"
+
+#ifdef CONFIG_ARM64
+#include "hook/arm64/branch_insn.h"
+#endif
+
+/* changelog
+ *
+ * 20260430 - intercept ksu sid
+ *
+ */
+// init as disabled by default
+
+static bool ksu_avc_spoof_enabled __read_mostly = false;
 static u32 ksu_sid __read_mostly = 0;
 static u32 priv_app_sid __read_mostly = 0;
 
-static inline int ksu_selinux_get_sids()
+static inline int ksu_selinux_get_sids(void)
 {
 	int err = security_secctx_to_secid("u:r:priv_app:s0:c512,c768", strlen("u:r:priv_app:s0:c512,c768"), &priv_app_sid);
 	if (!err)
 		pr_info("selinux_hide: priv_app_sid: %u\n", priv_app_sid);
 
-	err = security_secctx_to_secid(KERNEL_SU_CONTEXT, strlen(KERNEL_SU_CONTEXT), &ksu_sid);
+	err = security_secctx_to_secid("u:r:ksu:s0", strlen("u:r:ksu:s0"), &ksu_sid);
 	if (err)
 		pr_info("selinux_hide: ksu_sid: %u\n", ksu_sid);
 
@@ -62,33 +79,55 @@ static __always_inline void ksu_slow_avc_audit_inline(u32 *tsid)
 
 struct selinux_state;
 static void *slow_avc_audit_fn __read_mostly = NULL;
+static struct arm64_branch_patch_site slow_avc_audit_sites[3];
+static atomic_t slow_avc_audit_active = ATOMIC_INIT(0);
 
 static int __nocfi __overloadable ksu_slow_avc_audit_handler(u32 ssid, u32 tsid, u16 tclass, u32 requested, u32 audited, u32 denied, int result, struct common_audit_data *a)
 {
 	int (*orig_fn)(u32 ssid, u32 tsid, u16 tclass, u32 requested, u32 audited, u32 denied, int result, struct common_audit_data *a) = slow_avc_audit_fn;
+	int ret;
+
+	atomic_inc(&slow_avc_audit_active);
 	ksu_slow_avc_audit_inline(&tsid);
-	return orig_fn(ssid, tsid, tclass, requested, audited, denied, result, a);
+	ret = orig_fn(ssid, tsid, tclass, requested, audited, denied, result, a);
+	atomic_dec(&slow_avc_audit_active);
+	return ret;
 }
 
 static int __nocfi __overloadable ksu_slow_avc_audit_handler(struct selinux_state *state, u32 ssid, u32 tsid, u16 tclass, u32 requested, u32 audited, u32 denied, int result, struct common_audit_data *a)
 {
 	int (*orig_fn)(struct selinux_state *state, u32 ssid, u32 tsid, u16 tclass, u32 requested, u32 audited, u32 denied, int result, struct common_audit_data *a) = slow_avc_audit_fn;
+	int ret;
+
+	atomic_inc(&slow_avc_audit_active);
 	ksu_slow_avc_audit_inline(&tsid);
-	return orig_fn(state, ssid, tsid, tclass, requested, audited, denied, result, a);
+	ret = orig_fn(state, ssid, tsid, tclass, requested, audited, denied, result, a);
+	atomic_dec(&slow_avc_audit_active);
+	return ret;
 }
 
 static int __nocfi __overloadable ksu_slow_avc_audit_handler(struct selinux_state *state, u32 ssid, u32 tsid, u16 tclass, u32 requested, u32 audited, u32 denied, int result, struct common_audit_data *a, unsigned int flags)
 {
 	int (*orig_fn)(struct selinux_state *state, u32 ssid, u32 tsid, u16 tclass, u32 requested, u32 audited, u32 denied, int result, struct common_audit_data *a, unsigned int flags) = slow_avc_audit_fn;
+	int ret;
+
+	atomic_inc(&slow_avc_audit_active);
 	ksu_slow_avc_audit_inline(&tsid);
-	return orig_fn(state, ssid, tsid, tclass, requested, audited, denied, result, a, flags);
+	ret = orig_fn(state, ssid, tsid, tclass, requested, audited, denied, result, a, flags);
+	atomic_dec(&slow_avc_audit_active);
+	return ret;
 }
 
 static int __nocfi __overloadable ksu_slow_avc_audit_handler(u32 ssid, u32 tsid, u16 tclass, u32 requested, u32 audited, u32 denied, int result, struct common_audit_data *a, unsigned int flags)
 {
 	int (*orig_fn)(u32 ssid, u32 tsid, u16 tclass, u32 requested, u32 audited, u32 denied, int result, struct common_audit_data *a, unsigned int flags) = slow_avc_audit_fn;
+	int ret;
+
+	atomic_inc(&slow_avc_audit_active);
 	ksu_slow_avc_audit_inline(&tsid);
-	return orig_fn(ssid, tsid, tclass, requested, audited, denied, result, a, flags);
+	ret = orig_fn(ssid, tsid, tclass, requested, audited, denied, result, a, flags);
+	atomic_dec(&slow_avc_audit_active);
+	return ret;
 }
 
 // now choose what we have
@@ -112,23 +151,48 @@ static void ksu_init_slow_avc_audit_hook(void)
 //	ret = arm64_bl_patch(kallsyms_lookup_name("audit_inode_permission"), 64 * sizeof(uint32_t), kallsyms_lookup_name("slow_avc_audit"), (uintptr_t)ksu_slow_avc_audit_hook);
 //	pr_info("avc_spoof: hook on slow_avc_audit on audit_inode_permission ret: %d\n", ret);
 
-	ret = arm64_bl_patch(kallsyms_lookup_name("avc_has_extended_perms"), 384 * sizeof(uint32_t), (uintptr_t)slow_avc_audit_fn, (uintptr_t)ksu_slow_avc_audit_hook);
+	ret = arm64_bl_patch_save(kallsyms_lookup_name("avc_has_extended_perms"), 384 * sizeof(uint32_t), (uintptr_t)slow_avc_audit_fn, (uintptr_t)ksu_slow_avc_audit_hook, &slow_avc_audit_sites[0]);
 	pr_info("avc_spoof: hook on slow_avc_audit on avc_has_extended_perms ret: %d\n", ret);
 
-	ret = arm64_bl_patch(kallsyms_lookup_name("avc_has_perm_flags"), 384 * sizeof(uint32_t), (uintptr_t)slow_avc_audit_fn, (uintptr_t)ksu_slow_avc_audit_hook);
+	ret = arm64_bl_patch_save(kallsyms_lookup_name("avc_has_perm_flags"), 384 * sizeof(uint32_t), (uintptr_t)slow_avc_audit_fn, (uintptr_t)ksu_slow_avc_audit_hook, &slow_avc_audit_sites[1]);
 	pr_info("avc_spoof: hook on slow_avc_audit on avc_has_perm_flags ret: %d\n", ret);
 
-	ret = arm64_bl_patch(kallsyms_lookup_name("avc_has_perm"), 384 * sizeof(uint32_t), (uintptr_t)slow_avc_audit_fn, (uintptr_t)ksu_slow_avc_audit_hook);
+	ret = arm64_bl_patch_save(kallsyms_lookup_name("avc_has_perm"), 384 * sizeof(uint32_t), (uintptr_t)slow_avc_audit_fn, (uintptr_t)ksu_slow_avc_audit_hook, &slow_avc_audit_sites[2]);
 	pr_info("avc_spoof: hook on slow_avc_audit on avc_has_perm ret: %d\n", ret);
 
 bail:
 	return;
 }
 
+static void ksu_exit_slow_avc_audit_hook(void)
+{
+	int i;
+	bool unpatched = false;
+
+	for (i = 0; i < ARRAY_SIZE(slow_avc_audit_sites); i++) {
+		if (slow_avc_audit_sites[i].patched) {
+			arm64_branch_unpatch(&slow_avc_audit_sites[i]);
+			unpatched = true;
+		}
+	}
+
+	if (!unpatched)
+		return;
+
+	while (atomic_read(&slow_avc_audit_active) > 0)
+		msleep(1);
+
+	synchronize_rcu();
+#ifdef CONFIG_TASKS_RCU
+	synchronize_rcu_tasks();
+#endif
+}
+
 #elif defined(CONFIG_KPROBES)
 
 #include <linux/kprobes.h>
-#include "include/arch.h"
+#include <linux/slab.h>
+#include "arch.h"
 
 static struct kprobe *slow_avc_audit_kp;
 static int slow_avc_audit_pre_handler(struct kprobe *p, struct pt_regs *regs)
@@ -161,7 +225,18 @@ static struct kprobe *__init_kprobe(const char *name, kprobe_pre_handler_t handl
 	return kp;
 }
 
-static void ksu_init_slow_avc_audit_hook(void) 
+static void __destroy_kprobe(struct kprobe **kp_ptr)
+{
+	struct kprobe *kp = *kp_ptr;
+	if (!kp)
+		return;
+	unregister_kprobe(kp);
+	synchronize_rcu();
+	kfree(kp);
+	*kp_ptr = NULL;
+}
+
+static void ksu_init_slow_avc_audit_hook(void)
 {
 	int ret = ksu_selinux_get_sids();
 	if (ret)
@@ -170,11 +245,83 @@ static void ksu_init_slow_avc_audit_hook(void)
 	slow_avc_audit_kp = __init_kprobe("slow_avc_audit", slow_avc_audit_pre_handler);
 }
 
+static void ksu_exit_slow_avc_audit_hook(void)
+{
+	__destroy_kprobe(&slow_avc_audit_kp);
+}
+
 #else /* ! CONFIG_KPROBES */
 
 #define ksu_init_slow_avc_audit_hook() do { } while (0)
+#define ksu_exit_slow_avc_audit_hook() do { } while (0)
 
 #endif /* ! CONFIG_KPROBES */
 
+void ksu_avc_spoof_enable(void);
+void ksu_avc_spoof_disable(void);
 
-#endif // __KSU_H_SLOW_AVC_AUDIT_HOOK
+static int avc_spoof_feature_get(u64 *value)
+{
+	*value = ksu_avc_spoof_enabled ? 1 : 0;
+	return 0;
+}
+
+static int avc_spoof_feature_set(u64 value)
+{
+	bool enable = value != 0;
+
+	if (enable == ksu_avc_spoof_enabled) {
+		pr_info("avc_spoof: no need to change\n");
+		return 0;
+	}
+
+	ksu_avc_spoof_enabled = enable;
+
+	if (enable)
+		ksu_avc_spoof_enable();
+	else
+		ksu_avc_spoof_disable();
+
+	pr_info("avc_spoof: set to %d\n", enable);
+
+	return 0;
+}
+
+static const struct ksu_feature_handler avc_spoof_handler = {
+	.feature_id = KSU_FEATURE_AVC_SPOOF,
+	.name = "avc_spoof",
+	.get_handler = avc_spoof_feature_get,
+	.set_handler = avc_spoof_feature_set,
+};
+
+void ksu_avc_spoof_disable(void)
+{
+	ksu_avc_spoof_enabled = false;
+	pr_info("avc_spoof: slow_avc_audit spoofing disabled!\n");
+}
+
+void ksu_avc_spoof_enable(void)
+{
+	ksu_avc_spoof_enabled = true;
+	pr_info("avc_spoof: slow_avc_audit spoofing enabled!\n");
+}
+
+void ksu_avc_spoof_late_init(void)
+{
+	ksu_avc_spoof_enable();
+}
+
+void __init ksu_avc_spoof_init(void)
+{
+	ksu_init_slow_avc_audit_hook();
+
+	if (ksu_register_feature_handler(&avc_spoof_handler))
+		pr_err("Failed to register avc spoof feature handler\n");
+}
+
+void __exit ksu_avc_spoof_exit(void)
+{
+	ksu_avc_spoof_disable();
+	ksu_exit_slow_avc_audit_hook();
+	ksu_unregister_feature_handler(KSU_FEATURE_AVC_SPOOF);
+}

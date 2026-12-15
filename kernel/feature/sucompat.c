@@ -25,6 +25,7 @@
 #include "hook/syscall_hook.h"
 #include "supercall/supercall.h"
 #include "sulog/event.h"
+#include "sulog/tiny_sulog.h"
 #include "ksu.h"
 #include "util.h"
 

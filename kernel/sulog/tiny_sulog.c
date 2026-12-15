@@ -1,3 +1,16 @@
+#include <linux/cred.h>
+#include <linux/ktime.h>
+#include <linux/math64.h>
+#include <linux/mutex.h>
+#include <linux/printk.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/types.h>
+#include <linux/uaccess.h>
+
+#include "klog.h" // IWYU pragma: keep
+#include "sulog/tiny_sulog.h"
+
 // half assed ringbuffer
 // 8 bytes
 struct sulog_entry {
@@ -13,13 +26,29 @@ static uint8_t sulog_index_next = 0;
 
 static DEFINE_MUTEX(sulog_lock);
 
-void tiny_sulog_init_heap()
+void tiny_sulog_init_heap(void)
 {
-	sulog_buf_ptr = kzalloc(SULOG_BUFSIZ, GFP_KERNEL);
-	if (!sulog_buf_ptr)
+	void *buf = kzalloc(SULOG_BUFSIZ, GFP_KERNEL);
+	if (!buf)
 		return;
-	
-	pr_info("sulog_init: allocated %lu bytes on 0x%p \n", SULOG_BUFSIZ, sulog_buf_ptr);
+
+	WRITE_ONCE(sulog_buf_ptr, buf);
+	pr_info("sulog_init: allocated %lu bytes on 0x%p \n", SULOG_BUFSIZ, buf);
+}
+
+void tiny_sulog_exit_heap(void)
+{
+	void *buf;
+
+	mutex_lock(&sulog_lock);
+	buf = sulog_buf_ptr;
+	WRITE_ONCE(sulog_buf_ptr, NULL);
+	mutex_unlock(&sulog_lock);
+
+	if (buf) {
+		memzero_explicit(buf, SULOG_BUFSIZ);
+		kfree(buf);
+	}
 }
 
 /**
@@ -50,7 +79,7 @@ static inline uint32_t boottime_s_get()
 
 void write_sulog(uint8_t sym)
 {
-	if (!sulog_buf_ptr)
+	if (!READ_ONCE(sulog_buf_ptr))
 		return;
 
 	struct sulog_entry entry = {0};
@@ -64,6 +93,11 @@ void write_sulog(uint8_t sym)
 	// however this still has to be locked for exclusion as theres a reader
 
 	mutex_lock(&sulog_lock);
+
+	if (!sulog_buf_ptr) {
+		mutex_unlock(&sulog_lock);
+		return;
+	}
 
 	unsigned int offset = sulog_index_next * sizeof(struct sulog_entry);
 
@@ -92,7 +126,7 @@ struct sulog_entry_rcv_ptr {
 
 int send_sulog_dump(void __user *uptr)
 {
-	if (!sulog_buf_ptr)
+	if (!READ_ONCE(sulog_buf_ptr))
 		return 1;
 
 	struct sulog_entry_rcv_ptr sbuf = {0};
@@ -111,6 +145,11 @@ int send_sulog_dump(void __user *uptr)
 		return 1;
 
 	mutex_lock(&sulog_lock);
+
+	if (!sulog_buf_ptr) {
+		mutex_unlock(&sulog_lock);
+		return 1;
+	}
 
 	// send index
 	if (copy_to_user((void __user *)(uintptr_t)sbuf.index_ptr, &sulog_index_next, sizeof(sulog_index_next) )) {

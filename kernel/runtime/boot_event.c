@@ -1,4 +1,5 @@
 #include "feature/selinux_hide.h"
+#include "feature/avc_spoof.h"
 #include <linux/err.h>
 #include <linux/fs.h>
 #include <linux/namei.h>
