@@ -19,7 +19,6 @@
 #include "util.h"
 #include "klog.h" // IWYU pragma: keep
 #include "manager/manager_identity.h"
-#include "supercall/supercall.h"
 #include "sulog/tiny_sulog.h"
 #include "feature/spoof_uname.h"
 

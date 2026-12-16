@@ -15,6 +15,7 @@
 #define __KSU_H_ARM64_BL_PATCH
 
 #include <linux/version.h>
+#include <linux/cpu.h>
 #include <linux/uaccess.h>
 #include <asm/insn.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
@@ -65,6 +66,22 @@ struct arm64_branch_patch_site {
 	uint32_t orig_insn;
 	bool patched;
 };
+
+static inline int arm64_branch_patch_insn(void *addr, uint32_t insn)
+{
+	void *arr_addr[] = { addr };
+	uint32_t arr_insn[] = { insn };
+	int res;
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 13, 0)
+	cpus_read_lock();
+#endif
+	res = aarch64_insn_patch_text(arr_addr, arr_insn, 1);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 13, 0)
+	cpus_read_unlock();
+#endif
+	return res;
+}
 
 #define BRANCH_TYPE_B		1
 #define BRANCH_TYPE_BL		2
@@ -137,10 +154,7 @@ start_scan:
 	else
 		insn = aarch64_insn_gen_branch_imm(curr_addr, hook_addr, AARCH64_INSN_BRANCH_NOLINK);
 
-	void *arr_addr[] = { (void*)curr_addr };
-	uint32_t arr_insn[] = { insn };
-
-	int res = aarch64_insn_patch_text(arr_addr, arr_insn, 1);
+	int res = arm64_branch_patch_insn((void *)curr_addr, insn);
 	pr_info("%s: patched callsite: 0x%lx ret: %d\n", __func__, curr_addr, res);
 
 	if (!res && site) {
@@ -172,10 +186,7 @@ static noinline int arm64_branch_unpatch(struct arm64_branch_patch_site *site)
 
 	might_sleep();
 
-	void *arr_addr[] = { (void *)site->callsite };
-	uint32_t arr_insn[] = { site->orig_insn };
-
-	int res = aarch64_insn_patch_text(arr_addr, arr_insn, 1);
+	int res = arm64_branch_patch_insn((void *)site->callsite, site->orig_insn);
 	pr_info("%s: restored callsite: 0x%lx ret: %d\n", __func__, site->callsite, res);
 	if (!res) {
 		site->patched = false;

@@ -68,7 +68,7 @@ source .github/scripts/setup-rust-build.sh "$TARGET" 26
 export PATH="$LLVM_BIN:$HOME/.cargo/bin:$PATH"
 
 DIR="$(pwd)"
-DDK_RELEASE="$(grep -oP "default: '[0-9]+'" .github/workflows/ddk-lkm.yml | grep -oP '[0-9]+' || echo '20260828')"
+DDK_RELEASE="$(grep -oP "default: '[0-9]+'" .github/workflows/ddk-lkm.yml | grep -oP '[0-9]+' || echo '20261202')"
 VALID_KMIS="$(grep android .github/workflows/build-lkm.yml | sed 's/.*- android/android/g')"
 
 BUILD_KSUD=0
