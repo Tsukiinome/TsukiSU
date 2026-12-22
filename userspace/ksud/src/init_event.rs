@@ -59,6 +59,14 @@ pub fn on_post_fs_data() -> Result<()> {
     }
 
     let safe_mode = crate::utils::is_safe_mode();
+
+    // Manual safe mode is already the nuclear option (all modules get
+    // disabled a few lines below); only run the automatic bootloop watchdog
+    // on a normal boot attempt.
+    if !safe_mode {
+        crate::bootwatch::check_and_escalate();
+    }
+
     let wait = ScriptWait::Until(Instant::now() + defs::BOOT_STAGE_TIMEOUT);
 
     if safe_mode {
@@ -90,6 +98,11 @@ pub fn on_post_fs_data() -> Result<()> {
     if let Err(e) = handle_updated_modules() {
         warn!("handle updated modules failed: {e}");
     }
+
+    // Now that this boot's module set is decided, arm the watchdog: if we
+    // never reach on_boot_completed, the next boot's check_and_escalate()
+    // above will know a bootloop happened.
+    crate::bootwatch::arm();
 
     if let Err(e) = prune_modules() {
         warn!("prune modules failed: {e}");
@@ -209,6 +222,10 @@ pub fn on_boot_completed() {
 
     ksucalls::report_boot_complete();
     info!("on_boot_completed triggered!");
+
+    // Reaching here proves this boot was fine: clear any bootwatch state
+    // (armed/single/all) left over from the escalation above.
+    crate::bootwatch::clear();
 
     crate::preinit::on_boot_completed();
 

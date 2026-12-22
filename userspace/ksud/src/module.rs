@@ -667,6 +667,13 @@ pub fn handle_updated_modules() -> Result<()> {
                 remove_dir_all(&module_dir)?;
             }
             rename(updated_module, &module_dir)?;
+
+            // Track this as the module to blame first if the very next boot
+            // never reaches boot-completed (see bootwatch.rs).
+            if let Some(id) = name.to_str() {
+                crate::bootwatch::record_last_changed_module(id);
+            }
+
             if removed {
                 let path = module_dir.join(defs::REMOVE_FILE_NAME);
                 if let Err(e) = ensure_file_exists(&path) {
