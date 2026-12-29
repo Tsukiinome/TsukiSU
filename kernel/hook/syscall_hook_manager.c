@@ -28,7 +28,22 @@
 // sys_enter handler: redirect hooked syscalls to the dispatcher
 static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
 {
-    if (!ksu_task_marked(current))
+    // mount_hide (feature/mount_hide.c) needs to see openat() from ANY
+    // reader, not just tasks KSU already marked (root/zygote/allowlisted
+    // - see tp_marker.c): the whole point of that feature is rewriting
+    // another process's /proc/<pid>/mountinfo as read cross-process, e.g.
+    // by a root shell or a scanning app that was never itself marked.
+    // Gating on ksu_task_marked(current) here meant that read's openat()
+    // never even reached ksu_has_syscall_hook() below, so mount_hide
+    // silently never fired for it - consistent with dmesg never showing
+    // a single "mount_hide:" line across three earlier attempts at fixing
+    // the rewrite logic itself, when the real bug was never reaching it.
+    //
+    // __NR_openat is only ever registered for ksu_hook_openat (mount_hide),
+    // so this only widens dispatch for that one syscall, not every syscall
+    // for every process - sucompat's setresuid/execve/execveat/newfstatat/
+    // faccessat hooks still require ksu_task_marked(current) as before.
+    if (!ksu_task_marked(current) && id != __NR_openat)
         return;
 
 #if defined(__x86_64__)

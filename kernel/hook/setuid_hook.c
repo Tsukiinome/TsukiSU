@@ -42,6 +42,22 @@ int ksu_handle_setresuid(uid_t old_uid, uid_t new_uid)
             spin_unlock_irq(&current->sighand->siglock);
         }
         ksu_mark_task(current, true);
+    } else if (ksu_uid_should_umount(new_uid) || is_isolated_process(new_uid)) {
+        // This is exactly the population kernel_umount (right below) hides
+        // module mounts from - and so exactly the population mount_hide
+        // (feature/mount_hide.c, hooked on __NR_openat) needs to keep
+        // seeing, since that's who it has to rewrite /proc/self/mountinfo
+        // for. ksu_unmark_current() here would strip the mark from this
+        // process the instant it specializes, and - because KSU is
+        // typically the sole sys_enter tracepoint listener on a real device
+        // (see ksu_set_only_listener_locked in tp_marker.c) - that silently
+        // stops the kernel from ever calling the tracepoint handler for any
+        // of this process's syscalls again, openat() included. That's why
+        // mount_hide never once logged a line for a real app's own
+        // /proc/self/mountinfo read across three earlier attempts at fixing
+        // its rewrite logic: the bug was never reaching it in the first
+        // place, not the rewrite itself.
+        ksu_mark_task(current, true);
     } else {
         ksu_unmark_current();
     }
