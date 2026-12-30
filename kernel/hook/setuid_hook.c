@@ -57,6 +57,23 @@ int ksu_handle_setresuid(uid_t old_uid, uid_t new_uid)
         // /proc/self/mountinfo read across three earlier attempts at fixing
         // its rewrite logic: the bug was never reaching it in the first
         // place, not the rewrite itself.
+        //
+        // Marking a task means the redirect trick in ksu_sys_enter_handler
+        // can now fire for it, which rewrites the *real* syscall number
+        // into regs->orig_ax as ksu_dispatcher_nr (a vehicle syscall,
+        // __NR_reboot) before the kernel runs it. Every other marked branch
+        // above pre-allows __NR_reboot in this process's own seccomp filter
+        // for exactly that reason - without it, an ordinary app's seccomp
+        // policy (which normally allows openat() but not reboot()) sees the
+        // substituted number instead and kills the process. Missing this
+        // for this branch on the first pass of this fix broke unrelated
+        // apps/modules that run inside a hidden-from app's process the
+        // moment they made their first syscall after specializing.
+        if (current->seccomp.mode == SECCOMP_MODE_FILTER && current->seccomp.filter) {
+            spin_lock_irq(&current->sighand->siglock);
+            ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
+            spin_unlock_irq(&current->sighand->siglock);
+        }
         ksu_mark_task(current, true);
     } else {
         ksu_unmark_current();
