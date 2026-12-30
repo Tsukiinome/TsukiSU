@@ -42,40 +42,26 @@ int ksu_handle_setresuid(uid_t old_uid, uid_t new_uid)
             spin_unlock_irq(&current->sighand->siglock);
         }
         ksu_mark_task(current, true);
-    } else if (ksu_uid_should_umount(new_uid) || is_isolated_process(new_uid)) {
-        // This is exactly the population kernel_umount (right below) hides
-        // module mounts from - and so exactly the population mount_hide
-        // (feature/mount_hide.c, hooked on __NR_openat) needs to keep
-        // seeing, since that's who it has to rewrite /proc/self/mountinfo
-        // for. ksu_unmark_current() here would strip the mark from this
-        // process the instant it specializes, and - because KSU is
-        // typically the sole sys_enter tracepoint listener on a real device
-        // (see ksu_set_only_listener_locked in tp_marker.c) - that silently
-        // stops the kernel from ever calling the tracepoint handler for any
-        // of this process's syscalls again, openat() included. That's why
-        // mount_hide never once logged a line for a real app's own
-        // /proc/self/mountinfo read across three earlier attempts at fixing
-        // its rewrite logic: the bug was never reaching it in the first
-        // place, not the rewrite itself.
-        //
-        // Marking a task means the redirect trick in ksu_sys_enter_handler
-        // can now fire for it, which rewrites the *real* syscall number
-        // into regs->orig_ax as ksu_dispatcher_nr (a vehicle syscall,
-        // __NR_reboot) before the kernel runs it. Every other marked branch
-        // above pre-allows __NR_reboot in this process's own seccomp filter
-        // for exactly that reason - without it, an ordinary app's seccomp
-        // policy (which normally allows openat() but not reboot()) sees the
-        // substituted number instead and kills the process. Missing this
-        // for this branch on the first pass of this fix broke unrelated
-        // apps/modules that run inside a hidden-from app's process the
-        // moment they made their first syscall after specializing.
-        if (current->seccomp.mode == SECCOMP_MODE_FILTER && current->seccomp.filter) {
-            spin_lock_irq(&current->sighand->siglock);
-            ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
-            spin_unlock_irq(&current->sighand->siglock);
-        }
-        ksu_mark_task(current, true);
     } else {
+        // REVERTED (2026-12-29): a first pass here tried also marking every
+        // process kernel_umount hides mounts from (ksu_uid_should_umount()
+        // || is_isolated_process()), specifically so mount_hide's openat
+        // hook could see these processes' own /proc/self/mountinfo reads -
+        // see the (now reverted) history of this branch for the reasoning.
+        // That population turned out to be broader and riskier than
+        // intended: it also covers non-app system processes this policy
+        // applies to (system_server and/or a Zygisk companion process are
+        // the leading suspects, not yet confirmed on-device), and marking
+        // one of those broke an unrelated module's system service
+        // (reported: HMA-TS stopped activating) even after a seccomp
+        // pre-allow fix for the originally-suspected app-process case.
+        // Reverting to the original, narrower behavior (unmark everyone
+        // outside the su/allowlist) until there's a way to test the
+        // broader marking change in isolation rather than against the
+        // user's daily-driver device. mount_hide's own cross-process gate
+        // bypass in syscall_hook_manager.c (independent of this function)
+        // is kept, since that one is scoped to a single syscall number and
+        // hasn't shown any side effects.
         ksu_unmark_current();
     }
 
