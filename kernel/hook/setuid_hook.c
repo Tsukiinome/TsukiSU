@@ -42,6 +42,33 @@ int ksu_handle_setresuid(uid_t old_uid, uid_t new_uid)
             spin_unlock_irq(&current->sighand->siglock);
         }
         ksu_mark_task(current, true);
+    } else if (ksu_uid_should_umount(new_uid) || is_isolated_process(new_uid)) {
+        // mount_hide (feature/mount_hide.c) needs the kernel to actually
+        // notify us about this process's syscalls at all. That notification
+        // is gated per-task by tp_marker.c's ksu_set_only_listener_locked():
+        // when KSU is the sole tracepoint listener (the common case), an
+        // unmarked task never gets TIF_SYSCALL_TRACEPOINT set, so
+        // ksu_sys_enter_handler() is never even called for it - confirmed by
+        // reading tp_marker.c directly. No amount of logic inside that
+        // handler can help an unmarked task's openat() reach mount_hide,
+        // which is exactly why dmesg never showed a single "mount_hide:"
+        // line for these apps across every earlier attempt.
+        //
+        // These are precisely the uids kernel_umount.c already hides modules
+        // from, so marking them doesn't expose anything new - it only lets
+        // KSU see the syscalls of a population it's already acting on.
+        //
+        // Same seccomp pre-allow as the branch above, and for the same
+        // reason: marking enables the dispatcher's __NR_reboot "vehicle
+        // syscall" redirect, which an ordinary app's seccomp-bpf filter
+        // would otherwise kill. Missing this exact line broke HMA-TS the
+        // first time this fix was tried.
+        if (current->seccomp.mode == SECCOMP_MODE_FILTER && current->seccomp.filter) {
+            spin_lock_irq(&current->sighand->siglock);
+            ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
+            spin_unlock_irq(&current->sighand->siglock);
+        }
+        ksu_mark_task(current, true);
     } else {
         ksu_unmark_current();
     }
