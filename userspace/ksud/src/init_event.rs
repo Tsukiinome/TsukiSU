@@ -58,6 +58,8 @@ pub fn on_post_fs_data() -> Result<()> {
         return Ok(());
     }
 
+    crate::module::init_module_dirs();
+
     let safe_mode = crate::utils::is_safe_mode();
 
     // Manual safe mode is already the nuclear option (all modules get
