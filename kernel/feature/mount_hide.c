@@ -64,11 +64,13 @@
 //      convention real mountinfo already uses for a namespace's root
 //      entry, so a re-parented orphan doesn't look like anything
 //      unusual,
-//   5. write the result into an anonymous shmem-backed file and hand
+//   5. clone a genuine filp_open() of the real path via alloc_file_clone()
+//      so the new fd keeps the real file's dentry/inode (see "Identity
+//      preservation" below), swap in our own read()/release(), and hand
 //      that fd back instead of the real one.
 //
 // Everything here is plain, public, cross-version VFS API
-// (filp_open/kernel_read/kernel_write/shmem_file_setup/fd_install) -
+// (filp_open/kernel_read/alloc_file_clone/fd_install) -
 // deliberately not touching struct mount's private layout, which
 // differs across the KMIs this repo builds for (android12-5.10 through
 // android17-6.18) and would be far riskier to get wrong blind.
@@ -111,8 +113,38 @@
 // still whatever procfs resolves it to - that target process's own
 // mountinfo - so the collect/rewrite logic itself needed no changes,
 // only the decision of whether to intercept in the first place.
+//
+// --- Identity preservation ---
+//
+// That cross-process fix made this hook actually fire for the first
+// time (confirmed on-device via dmesg), which immediately surfaced a
+// second, independent bug that had never been exercised before: the
+// very first version of mount_hide_install_shadow_fd() served the
+// rewritten content from an anonymous shmem_file_setup() file. That
+// file has its own, unrelated superblock - so stat()-ing the real path
+// directly and fstat()-ing the fd we hand back for it produced two
+// different device numbers. A 2026-12-31 Duck Detector report caught
+// exactly that ("Mount consistency: Filesystem mismatch, direct=...
+// resolved=..."), which is a far more obvious giveaway than the
+// mountinfo gap this file exists to close in the first place.
+//
+// Fixed by never allocating a separate file/inode at all:
+// mount_hide_install_shadow_fd() now does its own filp_open() of the
+// real path (same call kernel_umount already relies on elsewhere in
+// this codebase) purely to get a genuine struct path, then hands that
+// to alloc_file_clone() - a standard, long-standing VFS helper (used by
+// overlayfs for exactly this "same identity, different behavior" case)
+// that builds a brand-new, independent struct file sharing that path's
+// dentry/inode, with our own file_operations instead of procfs's. The
+// clone never runs procfs's own ->open() (no seq_file state to clash
+// with), and the real filp_open()'d file is fput() normally right after
+// cloning, so its own ->release() runs exactly as the kernel expects -
+// nothing about the real file's lifecycle is shortcut or skipped. Any
+// stat()/fstat() on the fd we install now reports the same device and
+// inode as a plain stat() of the path, because it *is* the same inode.
 
 #include <linux/cred.h>
+#include <linux/export.h>
 #include <linux/fcntl.h>
 #include <linux/fdtable.h>
 #include <linux/file.h>
@@ -120,7 +152,6 @@
 #include <linux/kernel.h>
 #include <linux/pid.h>
 #include <linux/sched.h>
-#include <linux/shmem_fs.h>
 #include <linux/slab.h>
 #include <linux/sort.h>
 #include <linux/string.h>
@@ -542,31 +573,80 @@ static char *mount_hide_slurp(const char *path, size_t *out_len)
     return buf;
 }
 
-// Builds an anonymous shmem-backed file containing `data` (len bytes)
-// and installs it as a brand new fd in the current process, honoring
-// O_CLOEXEC from the original openat() flags. Returns the new fd, or a
-// negative errno.
-static int mount_hide_install_shadow_fd(const char *data, size_t len, int openat_flags)
+struct mount_hide_shadow {
+    char *data;
+    size_t len;
+};
+
+static ssize_t mount_hide_shadow_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
 {
-    struct file *shadow;
-    int fd;
-    loff_t pos = 0;
-    ssize_t written;
+    struct mount_hide_shadow *s = file->private_data;
 
-    shadow = shmem_file_setup("mountinfo_shadow", len, 0);
-    if (IS_ERR(shadow))
-        return PTR_ERR(shadow);
+    if (!s)
+        return 0;
+    return simple_read_from_buffer(buf, count, ppos, s->data, s->len);
+}
 
-    written = kernel_write(shadow, data, len, &pos);
-    if (written < 0 || (size_t)written != len) {
-        fput(shadow);
-        return written < 0 ? (int)written : -EIO;
+static int mount_hide_shadow_release(struct inode *inode, struct file *file)
+{
+    struct mount_hide_shadow *s = file->private_data;
+
+    if (s) {
+        kvfree(s->data);
+        kfree(s);
     }
-    shadow->f_pos = 0;
+    return 0;
+}
+
+static const struct file_operations mount_hide_shadow_fops = {
+    .owner = THIS_MODULE,
+    .read = mount_hide_shadow_read,
+    .llseek = default_llseek,
+    .release = mount_hide_shadow_release,
+};
+
+// Installs `data` (len bytes) as a brand new fd's content for the
+// current process, honoring O_CLOEXEC from the original openat()
+// flags. Takes ownership of `data` on every return path (success or
+// failure) - the caller must not touch or free it afterwards. Returns
+// the new fd, or a negative errno.
+//
+// See the file header's "Identity preservation" section for why this
+// clones a real filp_open() of `path` instead of building an anonymous
+// shmem-backed file.
+static int mount_hide_install_shadow_fd(const char *path, char *data, size_t len, int openat_flags)
+{
+    struct file *real, *shadow;
+    struct mount_hide_shadow *s;
+    int fd;
+
+    real = filp_open(path, O_RDONLY, 0);
+    if (IS_ERR(real)) {
+        kvfree(data);
+        return PTR_ERR(real);
+    }
+
+    s = kmalloc(sizeof(*s), GFP_KERNEL);
+    if (!s) {
+        fput(real);
+        kvfree(data);
+        return -ENOMEM;
+    }
+    s->data = data;
+    s->len = len;
+
+    shadow = alloc_file_clone(real, real->f_mode, &mount_hide_shadow_fops);
+    fput(real);
+    if (IS_ERR(shadow)) {
+        kfree(s);
+        kvfree(data);
+        return PTR_ERR(shadow);
+    }
+    shadow->private_data = s;
 
     fd = get_unused_fd_flags(openat_flags & O_CLOEXEC);
     if (fd < 0) {
-        fput(shadow);
+        fput(shadow); // runs mount_hide_shadow_release(), frees s and data
         return fd;
     }
 
@@ -608,7 +688,10 @@ static long mount_hide_try_serve(const char *path, int openat_flags)
     renumbered_len =
         mount_hide_rewrite(raw, raw_len, mounts, mount_count, groups, group_count, renumbered, out_cap);
 
-    ret = mount_hide_install_shadow_fd(renumbered, renumbered_len, openat_flags);
+    // mount_hide_install_shadow_fd() takes ownership of `renumbered` on
+    // every return path (success or failure) - don't free it again below.
+    ret = mount_hide_install_shadow_fd(path, renumbered, renumbered_len, openat_flags);
+    renumbered = NULL;
 
 out:
     kvfree(raw);
